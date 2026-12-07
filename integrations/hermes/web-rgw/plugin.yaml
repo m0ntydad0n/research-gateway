@@ -1,0 +1,7 @@
+name: web-rgw
+version: "0.1.0"
+description: "Web search and extraction using a separately installed Research Gateway CLI."
+author: "Research Gateway contributors"
+kind: backend
+provides_web_providers:
+  - rgw

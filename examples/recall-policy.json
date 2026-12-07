@@ -1,0 +1,10 @@
+{
+  "projects": {
+    "public-notes": "general",
+    "acme-notes": "client_acme",
+    "product-research": "product"
+  },
+  "deny": [
+    {"contexts": ["restricted-workspace", "/profiles/product-agent"], "buckets": ["client_acme"]}
+  ]
+}

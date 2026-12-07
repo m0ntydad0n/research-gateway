@@ -1,0 +1,48 @@
+name: CI
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.11', '3.14']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install '.[dev]'
+      - run: python -m pytest -q
+      - run: python -m build
+      - name: Install wheel and exercise shipped commands outside checkout
+        shell: bash
+        run: |
+          python -m venv "$RUNNER_TEMP/installed"
+          "$RUNNER_TEMP/installed/bin/pip" install dist/*.whl pytest pytest-asyncio
+          cp -R tests "$RUNNER_TEMP/installed-tests"
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/installed/bin/python" -m pytest installed-tests -q
+          "$RUNNER_TEMP/installed/bin/rgw" doctor --json
+          "$RUNNER_TEMP/installed/bin/rgw" quickstart --example --out "$RUNNER_TEMP/example" --json
+          "$RUNNER_TEMP/installed/bin/rgw" discover --pack academic
+          "$RUNNER_TEMP/installed/bin/rgw" guide
+          "$RUNNER_TEMP/installed/bin/rgw-citations" --help
+          "$RUNNER_TEMP/installed/bin/rgw-init" --help
+      - uses: actions/upload-artifact@v4
+        with:
+          name: distributions-${{ matrix.python }}
+          path: dist/*
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - run: python -m pip install '.[dev]'
+      - run: python -m pip_audit --local

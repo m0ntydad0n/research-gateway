@@ -1,0 +1,60 @@
+[project]
+name = "research-gateway"
+version = "0.1.0"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE", "licenses/*.txt"]
+authors = [{name = "John Montgomery"}]
+description = "Self-hosted, SSRF-hardened deep-research data gateway (CLI + Daemon + MCP)"
+requires-python = ">=3.11"
+dependencies = [
+    "httpx>=0.27.0,<1",
+    "pydantic>=2.7.0,<3",
+    "typer>=0.12.0",
+    "fastapi>=0.115.0",
+    "uvicorn>=0.30.0",
+    "beautifulsoup4>=4.12.0",
+    "trafilatura>=2.0.0",
+    "markitdown[pdf]>=0.1.0",
+    "curl-cffi>=0.7.0",
+    "dnspython>=2.6.0",
+    "youtube-transcript-api>=0.6.2",
+    "edgartools>=3.0.0",
+    "fastmcp>=4.2.7,<5",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-asyncio>=0.24.0",
+    "build>=1.2",
+    "pip-audit>=2.7",
+]
+scrapling = [
+    "scrapling>=0.3.0",
+]
+
+[project.scripts]
+rgw = "rgw.cli:main"
+rgw-init = "rgw.research.init_research_run:main"
+rgw-citations = "rgw.research.sources:main"
+rgw-synthesis = "rgw.research.build_synthesis:main"
+rgw-review = "rgw.research.build_review_html:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/rgw"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_default_fixture_loop_scope = "function"
+
+[project.urls]
+Repository = "https://github.com/m0ntydad0n/research-gateway"
+Issues = "https://github.com/m0ntydad0n/research-gateway/issues"
+
+[tool.hatch.build.targets.sdist]
+include = ["/src", "/tests", "/docs", "/skills", "/integrations", "/examples", "/licenses", "/README.md", "/LICENSE", "/NOTICE", "/pyproject.toml", "/SECURITY.md", "/CONTRIBUTING.md", "/llms.txt", "/.mcp.json", "/.claude-plugin", "/.cursor-plugin", "/gemini-extension.json"]

@@ -1,0 +1,13 @@
+Research Gateway
+Copyright 2026 John Montgomery
+
+Original gateway code is licensed under Apache-2.0.
+The citation tools in src/rgw/research are adapted from the MIT-licensed
+Hermes Agent grounded-citations skill (Hermes Agent / Teknium, Nous Research),
+with additional workflow and review tooling. The original MIT permission
+notice is preserved in licenses/hermes-MIT.txt.
+Upstream: https://github.com/NousResearch/hermes-agent
+
+External APIs, fetched content, trademarks, and datasets remain subject to
+their owners' terms and licenses. This code license does not grant rights
+to redistribute retrieved content or access a provider service.

@@ -1,0 +1,1 @@
+{"name":"research-gateway","version":"0.1.0","description":"Evidence-backed research through the local rgw CLI and MCP server","author":{"name":"John Montgomery"},"skills":"./skills/","mcpServers":"./.mcp.json"}

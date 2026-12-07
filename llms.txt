@@ -1,0 +1,6 @@
+# Research Gateway
+
+- [Agent guide](docs/agent-guide.md): setup, safe research, command contracts.
+- [Research workflow](docs/research-workflow.md): evidence collection through build plan.
+- [Configuration](docs/configuration.md): provider keys, spending, recall policy.
+- [Security](SECURITY.md): trust boundaries and limitations.
