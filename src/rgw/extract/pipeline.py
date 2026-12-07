@@ -125,15 +125,17 @@ def _curl_cffi_safe_fetch(url: str, timeout: float = 20.0, max_bytes: int = DEFA
             body_buffer.extend(chunk)
             return len(chunk)
         try:
-            resp = cffi_requests.get(
-                current,
-                impersonate="chrome",
-                allow_redirects=False,
-                timeout=timeout,
+            with cffi_requests.Session(
                 trust_env=False,
-                content_callback=receive,
                 curl_options={CurlOpt.RESOLVE: [resolve_entry], CurlOpt.PROXY: b""},
-            )
+            ) as session:
+                resp = session.get(
+                    current,
+                    impersonate="chrome",
+                    allow_redirects=False,
+                    timeout=timeout,
+                    content_callback=receive,
+                )
         except Exception:
             if too_large:
                 raise ResponseTooLargeError(f"Response exceeded max_bytes ({max_bytes})")

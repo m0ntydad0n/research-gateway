@@ -22,7 +22,13 @@ app.add_typer(cache_app, name="cache")
 def _parse_params(param_list: Optional[List[str]], json_params: Optional[str]) -> dict:
     out: dict = {}
     if json_params:
-        out.update(json.loads(json_params))
+        try:
+            decoded = json.loads(json_params)
+            if not isinstance(decoded, dict):
+                raise ValueError("expected a JSON object")
+        except ValueError as exc:
+            raise typer.BadParameter(str(exc), param_hint="--json-params") from exc
+        out.update(decoded)
     for kv in param_list or []:
         if "=" not in kv:
             raise typer.BadParameter(f"Expected key=value, got {kv!r}")
@@ -140,8 +146,8 @@ def call(
     allow_paid: bool = typer.Option(False, "--allow-paid", help="Authorize Tier 2 paid spend"),
 ) -> None:
     """Invoke any registered Tier 1 ($0) or Tier 2 (paid) research adapter."""
-    gw = Gateway()
     params = _parse_params(param, json_params)
+    gw = Gateway()
     env = gw.call(source_id, params, allow_paid=allow_paid, no_cache=no_cache, max_chars=max_chars, ledger_path=ledger)
     _emit(env, fmt, out)
 
@@ -158,8 +164,8 @@ def recipe(
     allow_paid: bool = typer.Option(False, "--allow-paid", help="Authorize Tier 2 paid spend inside recipe"),
 ) -> None:
     """Run a parallel multi-source composite research recipe."""
-    gw = Gateway()
     params = _parse_params(param, json_params)
+    gw = Gateway()
     env = gw.recipe(recipe_name, params, allow_paid=allow_paid, no_cache=no_cache, ledger_path=ledger)
     _emit(env, fmt, out)
 

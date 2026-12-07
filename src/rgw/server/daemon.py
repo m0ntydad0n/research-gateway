@@ -99,6 +99,22 @@ def read(
     return _get_gw().read(url, max_chars=max_chars, no_cache=no_cache, allow_paid=allow_paid, run_id=run_id).model_dump()
 
 
+def _request_params(request: Request, *, call: bool = False) -> dict:
+    reserved = {"allow_paid", "no_cache", "params_json", "run_id"}
+    if call:
+        reserved.add("max_chars")
+    params = {k: v for k, v in request.query_params.items() if k not in reserved}
+    if request.query_params.get("params_json"):
+        try:
+            decoded = json.loads(request.query_params["params_json"])
+            if not isinstance(decoded, dict):
+                raise ValueError("params_json must be an object")
+            params.update(decoded)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return params
+
+
 @app.get("/v1/call/{source_id}")
 def call_source(
     source_id: str,
@@ -107,15 +123,10 @@ def call_source(
     no_cache: bool = False,
     max_chars: int = Query(DEFAULT_COMPACT_MAX_CHARS, ge=500, le=200000),
     params_json: str = "",
+    run_id: str | None = None,
 ):
-    reserved = {"allow_paid", "no_cache", "max_chars", "params_json"}
-    params = {k: v for k, v in request.query_params.items() if k not in reserved}
-    if params_json:
-        try:
-            params.update(json.loads(params_json))
-        except json.JSONDecodeError as exc:
-            raise HTTPException(status_code=400, detail=f"Invalid params_json: {exc}") from exc
-    return _get_gw().call(source_id, params, allow_paid=allow_paid, no_cache=no_cache, max_chars=max_chars).model_dump()
+    params = _request_params(request, call=True)
+    return _get_gw().call(source_id, params, allow_paid=allow_paid, no_cache=no_cache, max_chars=max_chars, run_id=run_id).model_dump()
 
 
 @app.get("/v1/recipe/{recipe_name}")
@@ -125,9 +136,9 @@ def run_recipe(
     allow_paid: bool = False,
     no_cache: bool = False,
 ):
-    reserved = {"allow_paid", "no_cache"}
-    params = {k: v for k, v in request.query_params.items() if k not in reserved}
-    return _get_gw().recipe(recipe_name, params, allow_paid=allow_paid, no_cache=no_cache).model_dump()
+    params = _request_params(request)
+    return _get_gw().recipe(recipe_name, params, allow_paid=allow_paid, no_cache=no_cache,
+                            run_id=request.query_params.get("run_id")).model_dump()
 
 
 @app.get("/v1/budget")

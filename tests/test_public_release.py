@@ -168,12 +168,12 @@ def test_curl_fallback_disables_proxies_and_bounds_body(monkeypatch):
     from rgw.extract.pipeline import _curl_cffi_safe_fetch
     from rgw.core.ssrf import ResponseTooLargeError
     monkeypatch.setattr('rgw.extract.pipeline.resolve_and_validate', lambda *a: ['93.184.216.34'])
-    def get(url, **kwargs):
-        assert kwargs.get('trust_env') is False
+    def get(self, **kwargs):
+        assert self.trust_env is False
         kwargs['content_callback'](b'abc')
         kwargs['content_callback'](b'def')
         return SimpleNamespace(headers={}, status_code=200, content=b'')
-    monkeypatch.setattr('rgw.extract.pipeline.cffi_requests.get', get)
+    monkeypatch.setattr('rgw.extract.pipeline.cffi_requests.Session._request_once', get)
     with pytest.raises(ResponseTooLargeError):
         _curl_cffi_safe_fetch('https://example.com', max_bytes=4)
     assert _curl_cffi_safe_fetch('https://example.com', max_bytes=6)[3] == b'abcdef'

@@ -4,23 +4,22 @@
 Usage:
   merge_ledgers.py OUT_LEDGER OUT_IDMAP NS=path/to/stream.ledger.json [NS=...]
 
-Sources are deduplicated by normalized URL (scheme/host lowercased, leading
-'www.' and trailing '/' dropped, fragment removed). Evidence quotes are unioned.
+Sources use the same conservative URL identity as registration (trailing slash
+and fragment removed; distinct hosts stay distinct). Evidence quotes are unioned.
 Parent ids are assigned in input order. OUT_IDMAP maps '<NS><child id>' (e.g.
 'A15') to the parent id, so stream findings can be re-cited in a synthesis.
 Stdlib only; the output loads with sources.py --ledger OUT_LEDGER.
 """
 import json
 import sys
-from urllib.parse import urlsplit, urlunsplit
+if __package__:
+    from .sources import normalize_url
+else:
+    from sources import normalize_url
 
 
 def norm(u):
-    p = urlsplit(u.strip())
-    host = p.netloc.lower()
-    if host.startswith("www."):
-        host = host[4:]
-    return urlunsplit((p.scheme.lower(), host, p.path.rstrip("/"), p.query, ""))
+    return normalize_url(u)
 
 
 def main(argv):
@@ -38,6 +37,14 @@ def main(argv):
                 parent.append(entry)
                 by_url[key] = entry
             else:
+                entry = by_url[key]
+                # Keep the first body capture; never mix artifact/hash from different captures.
+                if s.get("retrieved_body") and not entry.get("retrieved_body"):
+                    entry["retrieved_body"] = True
+                    for field in ("artifact_path", "content_hash"):
+                        entry.pop(field, None)
+                        if field in s:
+                            entry[field] = s[field]
                 have = {q["text"] for q in by_url[key]["quotes"]}
                 by_url[key]["quotes"] += [q for q in s.get("quotes", []) if q["text"] not in have]
             idmap[f"{ns}{s['id']}"] = by_url[key]["id"]

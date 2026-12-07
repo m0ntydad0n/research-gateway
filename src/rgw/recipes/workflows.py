@@ -49,22 +49,23 @@ def recipe_company_dossier(
     ats_slug: str | None = None,
     allow_paid: bool = False,
     no_cache: bool = False,
+    run_id: str | None = None,
 ) -> Envelope:
     t0 = time.monotonic()
     tasks: list[tuple[str, Any]] = [
-        ("gleif", lambda: gw.call("kyb.gleif_lei", {"query": company, "limit": 3}, no_cache=no_cache)),
-        ("github", lambda: gw.call("github.search", {"query": company, "limit": 5}, no_cache=no_cache)),
-        ("hn", lambda: gw.call("hn.search", {"query": company, "limit": 5}, no_cache=no_cache)),
-        ("news", lambda: gw.call("news.gdelt", {"query": company, "limit": 5}, no_cache=no_cache)),
+        ("gleif", lambda: gw.call("kyb.gleif_lei", {"query": company, "limit": 3}, no_cache=no_cache, run_id=run_id)),
+        ("github", lambda: gw.call("github.search", {"query": company, "limit": 5}, no_cache=no_cache, run_id=run_id)),
+        ("hn", lambda: gw.call("hn.search", {"query": company, "limit": 5}, no_cache=no_cache, run_id=run_id)),
+        ("news", lambda: gw.call("news.gdelt", {"query": company, "limit": 5}, no_cache=no_cache, run_id=run_id)),
     ]
     if domain:
-        tasks.append(("domain_intel", lambda: gw.call("intel.domain_rdap_dns_ct", {"domain": domain}, no_cache=no_cache)))
+        tasks.append(("domain_intel", lambda: gw.call("intel.domain_rdap_dns_ct", {"domain": domain}, no_cache=no_cache, run_id=run_id)))
     if ticker:
-        tasks.append(("sec_filings", lambda: gw.call("sec.company_filings", {"ticker_or_cik": ticker, "limit": 8}, no_cache=no_cache)))
+        tasks.append(("sec_filings", lambda: gw.call("sec.company_filings", {"ticker_or_cik": ticker, "limit": 8}, no_cache=no_cache, run_id=run_id)))
     if ats and ats_slug:
-        tasks.append(("ats_jobs", lambda: gw.call("jobs.ats_board", {"ats": ats, "board_slug": ats_slug, "limit": 15}, no_cache=no_cache)))
+        tasks.append(("ats_jobs", lambda: gw.call("jobs.ats_board", {"ats": ats, "board_slug": ats_slug, "limit": 15}, no_cache=no_cache, run_id=run_id)))
     if allow_paid:
-        tasks.append(("web_search", lambda: gw.search(f"{company} overview product pricing news", provider="auto", limit=5, allow_paid=True, no_cache=no_cache)))
+        tasks.append(("web_search", lambda: gw.search(f"{company} overview product pricing news", provider="auto", limit=5, allow_paid=True, no_cache=no_cache, run_id=run_id)))
 
     res = _run_parallel(tasks)
     sections = [f"# Company Dossier: {company}", ""]
@@ -105,13 +106,14 @@ def recipe_topic_sweep(
     read_top: int = 2,
     allow_paid: bool = False,
     no_cache: bool = False,
+    run_id: str | None = None,
 ) -> Envelope:
     t0 = time.monotonic()
     tasks: list[tuple[str, Any]] = [
-        ("web", lambda: gw.search(topic, provider="auto", limit=5, allow_paid=allow_paid, no_cache=no_cache)),
-        ("hn", lambda: gw.call("hn.search", {"query": topic, "limit": 5}, no_cache=no_cache)),
-        ("reddit", lambda: gw.call("social.reddit_public", {"query": topic, "limit": 5}, no_cache=no_cache)),
-        ("news", lambda: gw.call("news.gdelt", {"query": topic, "limit": 5}, no_cache=no_cache)),
+        ("web", lambda: gw.search(topic, provider="auto", limit=5, allow_paid=allow_paid, no_cache=no_cache, run_id=run_id)),
+        ("hn", lambda: gw.call("hn.search", {"query": topic, "limit": 5}, no_cache=no_cache, run_id=run_id)),
+        ("reddit", lambda: gw.call("social.reddit_public", {"query": topic, "limit": 5}, no_cache=no_cache, run_id=run_id)),
+        ("news", lambda: gw.call("news.gdelt", {"query": topic, "limit": 5}, no_cache=no_cache, run_id=run_id)),
     ]
     res = _run_parallel(tasks)
 
@@ -128,7 +130,7 @@ def recipe_topic_sweep(
 
     read_envs: dict[str, Envelope] = {}
     if urls_to_read:
-        read_tasks = [(f"read_{i}", (lambda url=u: gw.read(url, max_chars=8000, no_cache=no_cache))) for i, u in enumerate(urls_to_read, 1)]
+        read_tasks = [(f"read_{i}", (lambda url=u: gw.read(url, max_chars=8000, no_cache=no_cache, run_id=run_id))) for i, u in enumerate(urls_to_read, 1)]
         read_envs = _run_parallel(read_tasks)
 
     all_envs = list(res.values()) + list(read_envs.values())
@@ -172,9 +174,10 @@ def recipe_read_urls(
     max_chars: int = 8000,
     allow_paid: bool = False,
     no_cache: bool = False,
+    run_id: str | None = None,
 ) -> Envelope:
     t0 = time.monotonic()
-    tasks = [(f"url_{i}", (lambda url=u: gw.read(url, max_chars=max_chars, allow_paid=allow_paid, no_cache=no_cache))) for i, u in enumerate(urls, 1)]
+    tasks = [(f"url_{i}", (lambda url=u: gw.read(url, max_chars=max_chars, allow_paid=allow_paid, no_cache=no_cache, run_id=run_id))) for i, u in enumerate(urls, 1)]
     res = _run_parallel(tasks)
     sections = [f"# Batch Read ({len(urls)} URLs)", ""]
     total_cost = 0.0
@@ -211,13 +214,14 @@ def recipe_academic_scan(
     query: str,
     limit: int = 5,
     no_cache: bool = False,
+    run_id: str | None = None,
 ) -> Envelope:
     t0 = time.monotonic()
     tasks = [
-        ("openalex", lambda: gw.call("research.openalex", {"query": query, "limit": limit}, no_cache=no_cache)),
-        ("arxiv", lambda: gw.call("research.arxiv", {"query": query, "limit": limit}, no_cache=no_cache)),
-        ("pubmed", lambda: gw.call("research.pubmed", {"query": query, "limit": limit}, no_cache=no_cache)),
-        ("crossref", lambda: gw.call("research.crossref", {"query": query, "limit": limit}, no_cache=no_cache)),
+        ("openalex", lambda: gw.call("research.openalex", {"query": query, "limit": limit}, no_cache=no_cache, run_id=run_id)),
+        ("arxiv", lambda: gw.call("research.arxiv", {"query": query, "limit": limit}, no_cache=no_cache, run_id=run_id)),
+        ("pubmed", lambda: gw.call("research.pubmed", {"query": query, "limit": limit}, no_cache=no_cache, run_id=run_id)),
+        ("crossref", lambda: gw.call("research.crossref", {"query": query, "limit": limit}, no_cache=no_cache, run_id=run_id)),
     ]
     res = _run_parallel(tasks)
     sections = [f"# Academic Scan: {query}", ""]

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import inspect
+import json
 import math
 import os
 import pathlib
@@ -823,6 +824,21 @@ class Gateway:
             )
         return self._finalize_envelope(env, ledger_path=lpath)
 
+    def _remote_operation(self, path: str, params: dict[str, Any], *, allow_paid: bool,
+                          no_cache: bool, run_id: str | None, max_chars: int | None = None) -> Envelope:
+        query = {"params_json": json.dumps(params), "run_id": run_id or self.run_id,
+                 "allow_paid": str(allow_paid).lower(), "no_cache": str(no_cache).lower()}
+        if max_chars is not None:
+            query["max_chars"] = max_chars
+        response = httpx.get(
+            f"{self.daemon_url.rstrip('/')}/v1/{path}",
+            params=query,
+            headers={"Authorization": "Bearer " + os.environ.get("RGW_DAEMON_TOKEN", "")},
+            timeout=120.0,
+        )
+        response.raise_for_status()
+        return Envelope.model_validate(response.json())
+
     def call(
         self,
         source_id: str,
@@ -861,6 +877,11 @@ class Gateway:
                 run_id=run_id,
                 ledger_path=ledger_path,
             )
+
+        if self.daemon_url:
+            env = self._remote_operation(f"call/{source_id}", p, allow_paid=allow_paid,
+                                         no_cache=no_cache, run_id=run_id, max_chars=max_chars)
+            return self._finalize_envelope(env, ledger_path=ledger_path)
 
         handler = ADAPTER_HANDLERS.get(source_id)
         if handler is None:
@@ -940,9 +961,19 @@ class Gateway:
         allow_paid: bool = False,
         no_cache: bool = False,
         ledger_path: pathlib.Path | str | None = None,
+        run_id: str | None = None,
     ) -> Envelope:
         p = dict(params or {})
         name = recipe_name.strip().lower()
+        if name not in RECIPES:
+            return Envelope(ok=False, source=f"recipe.{name}", error=f"Unknown recipe: {recipe_name!r}").finalize()
+        if self.daemon_url:
+            env = self._remote_operation(f"recipe/{name}", p, allow_paid=allow_paid,
+                                         no_cache=no_cache, run_id=run_id)
+            return self._finalize_envelope(env, ledger_path=ledger_path)
+        for control in ("allow_paid", "no_cache", "gw"):
+            p.pop(control, None)
+        p["run_id"] = run_id or self.run_id
         if name == "company_dossier":
             kwargs = _coerce_kwargs(recipe_company_dossier, p)
             env = recipe_company_dossier(self, allow_paid=allow_paid, no_cache=no_cache, **kwargs)

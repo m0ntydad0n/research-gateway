@@ -166,7 +166,7 @@ def main(argv: list[str] | None = None) -> int:
         "cd \"$DIR\"\n\n"
         f"\"$PY\" \"$SCRIPTS/merge_ledgers.py\" master.ledger.json master-idmap.json {merge_line}\n"
         "\"$PY\" \"$SCRIPTS/build_synthesis.py\" \"$DIR\" --tokens SYNTHESIS.tokens.md --out SYNTHESIS.md\n"
-        f"\"$PY\" \"$SCRIPTS/build_review_html.py\" --out review.html --title {shlex.quote(topic + ' — Research Review')} --meta \"{today_iso}\" --doc \"synthesis|Synthesis|SYNTHESIS.md|cited.ledger.json\" --doc \"plan|Plan|PLAN.md|cited.ledger.json\"\n"
+        f"\"$PY\" \"$SCRIPTS/build_review_html.py\" --out review.html --title {shlex.quote(topic + ' — Research Review')} --meta \"{today_iso}\" --doc \"synthesis|Synthesis|SYNTHESIS.md|cited.ledger.json\" --doc \"plan|Plan|PLAN.md|master.ledger.json\"\n"
         "echo \"Verified: $DIR/SYNTHESIS.md and $DIR/review.html\"\n"
     )
     if _write_if_missing(finalize_path, finalize_content, force=args.force):

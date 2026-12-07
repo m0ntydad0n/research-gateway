@@ -5,6 +5,7 @@ Uses ?format=md and X-AAG-Max-Cost ceiling; trips circuit on HTTP 402.
 """
 from __future__ import annotations
 
+import math
 import time
 from typing import Any
 
@@ -49,7 +50,12 @@ def agentapigate_call(
         r.raise_for_status()
         raw = r.json()
         meta = raw.get("meta") or {}
-        cost = float(meta.get("cost_usd") or 0.0)
+        reported_cost = meta.get("cost_usd")
+        if reported_cost is None or isinstance(reported_cost, bool):
+            raise ValueError("Missing or invalid billing metadata; reservation retained")
+        cost = float(reported_cost)
+        if not math.isfinite(cost) or cost < 0:
+            raise ValueError("Invalid billing metadata; reservation retained")
         data = raw.get("data") or {}
         md_raw = data.get("markdown") if isinstance(data, dict) else None
         md, inv = sanitize_text(str(md_raw or data)[:24000])
