@@ -161,7 +161,9 @@ def test_invalid_json_is_usage_error_without_state(monkeypatch, payload, command
     monkeypatch.setattr(cli, 'Gateway', forbidden)
     result = CliRunner().invoke(cli.app, [command, 'example', '--json-params', payload])
     assert result.exit_code == 2, result.output
-    assert 'json-params' in result.output and 'Traceback' not in result.output
+    from rich.text import Text
+    output = Text.from_ansi(result.output).plain
+    assert 'json-params' in output and 'Traceback' not in output
 
 
 @pytest.mark.parametrize('payload', ['null', '[]', '3', '{'])
