@@ -21,6 +21,12 @@ PRIMARY_FILING_SOURCES = {
     "sec.full_text_search",
     "kyb.gleif_lei",
     "macro.fred",
+    "gov.federal_register",
+    "gov.ecfr",
+    "gov.usaspending",
+    "org.nonprofit_990",
+    "macro.bls",
+    "macro.treasury_fiscal",
 }
 
 SCHOLARLY_SOURCES = {

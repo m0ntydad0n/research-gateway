@@ -5,6 +5,14 @@ import pytest
 
 from rgw.adapters.tier1.company_finance import jobs_ats_board, macro_fred, sec_company_filings
 from rgw.adapters.tier1.feeds_ai import ai_huggingface, web_feed_read
+from rgw.adapters.tier1.gov_public import (
+    gov_ecfr,
+    gov_federal_register,
+    gov_usaspending,
+    macro_bls,
+    macro_treasury_fiscal,
+    org_nonprofit_990,
+)
 from rgw.adapters.tier1.tech_security import (
     github_repo_intel,
     intel_domain_rdap_dns_ct,
@@ -60,3 +68,33 @@ def test_live_sec_ticker_exchange_lookup():
     env = sec_company_filings("AAPL", mode="lookup", limit=3)
     assert env.ok and env.stage == "sec_tickers_exchange" and env.data["items"][0]["ticker"] == "AAPL", env.error
     assert env.data["items"][0]["exchange"]
+
+
+def test_live_gov_federal_register():
+    env = gov_federal_register("trucking", agency="federal-motor-carrier-safety-administration", limit=2)
+    assert env.ok and env.data["count"] >= 1, env.error
+
+
+def test_live_gov_ecfr_section():
+    env = gov_ecfr(title=49, section="395.3")
+    assert env.ok and env.stage == "ecfr_section" and "395.3" in env.markdown, env.error
+
+
+def test_live_gov_usaspending():
+    env = gov_usaspending("cloud", award_type="contracts", limit=2)
+    assert env.ok and env.data["count"] >= 1, env.error
+
+
+def test_live_org_nonprofit_990():
+    env = org_nonprofit_990(ein="530196605", limit=2)
+    assert env.ok and env.stage == "propublica_990_org" and len(env.data["filings"]) >= 1, env.error
+
+
+def test_live_macro_bls():
+    env = macro_bls("CPI,UNEMPLOYMENT", start_year=2025, end_year=2026, limit=3)
+    assert env.ok and env.data["series_count"] == 2 and env.data["series"][0]["latest"], env.error
+
+
+def test_live_macro_treasury_fiscal():
+    env = macro_treasury_fiscal("debt", limit=2)
+    assert env.ok and env.data["count"] >= 1 and env.data["rows"][0].get("tot_pub_debt_out_amt"), env.error

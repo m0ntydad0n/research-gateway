@@ -218,7 +218,7 @@ def recall_index(
 @app.command()
 def discover(
     query: str = typer.Option("", "--query", "-q", help="Keyword filter"),
-    pack: str = typer.Option("", "--pack", "-p", help="Pack filter: web|company|tech|academic|news|x|paid_fallback"),
+    pack: str = typer.Option("", "--pack", "-p", help="Pack filter: web|company|tech|academic|news|gov|x|paid_fallback"),
 ) -> None:
     """Search registered data sources by keyword or pack."""
     gw = Gateway()

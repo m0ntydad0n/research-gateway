@@ -37,7 +37,7 @@ def _get_gw() -> Gateway:
 
 @mcp.tool()
 def discover_sources(query: str = "", pack: str = "") -> str:
-    """Search registered research sources by keyword or pack (web, company, tech, academic, news, x)."""
+    """Search registered research sources by keyword or pack (web, company, tech, academic, news, gov, x)."""
     matches = _get_gw().discover(query=query, pack=pack)
     compact = [
         {"id": s.id, "pack": s.pack, "tier": s.tier, "cost_usd": s.estimated_cost_usd, "summary": s.summary}
