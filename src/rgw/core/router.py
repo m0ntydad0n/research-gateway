@@ -190,10 +190,10 @@ SOURCES: dict[str, SourceSpec] = {
         pack="company",
         tier="tier1_free",
         provider="sec_edgar",
-        summary="SEC EDGAR filings list (10-K, 10-Q, 8-K, DEF 14A) via edgartools ($0)",
+        summary="SEC EDGAR filings list (10-K, 10-Q, 8-K, DEF 14A) or fast ticker/CIK/exchange lookup (mode=lookup) ($0)",
         estimated_cost_usd=0.0,
         default_ttl_s=3600,
-        params_schema={"ticker_or_cik": "str", "form": "str|None", "limit": "int=10"},
+        params_schema={"ticker_or_cik": "str", "form": "str|None", "limit": "int=10", "mode": "str=filings|lookup"},
     ),
     "sec.xbrl_facts": SourceSpec(
         id="sec.xbrl_facts",

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import pytest
 
-from rgw.adapters.tier1.company_finance import jobs_ats_board, macro_fred
+from rgw.adapters.tier1.company_finance import jobs_ats_board, macro_fred, sec_company_filings
 from rgw.adapters.tier1.feeds_ai import ai_huggingface, web_feed_read
 from rgw.adapters.tier1.tech_security import (
     github_repo_intel,
@@ -54,3 +54,9 @@ def test_live_smartrecruiters_and_fred_preset():
 def test_live_domain_tranco_rank():
     env = intel_domain_rdap_dns_ct("github.com", include_ct=False, include_tranco=True)
     assert env.ok and isinstance(env.data.get("tranco_rank"), int) and env.data["tranco_rank"] > 0
+
+
+def test_live_sec_ticker_exchange_lookup():
+    env = sec_company_filings("AAPL", mode="lookup", limit=3)
+    assert env.ok and env.stage == "sec_tickers_exchange" and env.data["items"][0]["ticker"] == "AAPL", env.error
+    assert env.data["items"][0]["exchange"]

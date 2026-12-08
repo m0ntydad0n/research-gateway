@@ -24,6 +24,7 @@ from rgw.core.sanitizer import sanitize_text
 
 SEC_IDENTITY = os.environ.get("RGW_SEC_IDENTITY", "ResearchGateway/0.1 research-gateway@example.org")
 SEC_HEADERS = {"User-Agent": SEC_IDENTITY, "Accept": "application/json"}
+_SEC_TICKERS_CACHE: dict[str, Any] = {"fetched_at": 0.0, "rows": []}
 
 
 def _init_edgar():
@@ -32,7 +33,73 @@ def _init_edgar():
     return edgar
 
 
-def sec_company_filings(ticker_or_cik: str, form: str | None = None, limit: int = 10) -> Envelope:
+def _sec_ticker_exchange_lookup(query: str, limit: int = 10, timeout: float = 15.0) -> Envelope:
+    t0 = time.monotonic()
+    q = query.strip()
+    if not q:
+        return Envelope(ok=False, source="sec.company_filings", error="ticker_or_cik is required").finalize()
+    try:
+        now_ts = time.monotonic()
+        rows = _SEC_TICKERS_CACHE["rows"]
+        if not rows or (now_ts - float(_SEC_TICKERS_CACHE["fetched_at"])) > 3600:
+            r = httpx.get("https://www.sec.gov/files/company_tickers_exchange.json", headers=SEC_HEADERS, timeout=timeout)
+            r.raise_for_status()
+            raw = r.json()
+            fields = [str(f).lower() for f in (raw.get("fields") or ["cik", "name", "ticker", "exchange"])]
+            idx = {name: i for i, name in enumerate(fields)}
+            parsed = []
+            for entry in raw.get("data") or []:
+                if not isinstance(entry, list):
+                    continue
+                cik_val = str(entry[idx.get("cik", 0)]).zfill(10) if len(entry) > idx.get("cik", 0) else ""
+                name_val = str(entry[idx.get("name", 1)] or "") if len(entry) > idx.get("name", 1) else ""
+                ticker_val = str(entry[idx.get("ticker", 2)] or "") if len(entry) > idx.get("ticker", 2) else ""
+                exch_val = str(entry[idx.get("exchange", 3)] or "") if len(entry) > idx.get("exchange", 3) else ""
+                parsed.append({"cik": cik_val, "name": name_val, "ticker": ticker_val, "exchange": exch_val})
+            _SEC_TICKERS_CACHE["rows"] = parsed
+            _SEC_TICKERS_CACHE["fetched_at"] = now_ts
+            rows = parsed
+
+        q_up = q.upper()
+        q_cik = q.lstrip("0") if q.isdigit() else ""
+        exact, partial = [], []
+        for row in rows:
+            t_up = row["ticker"].upper()
+            n_up = row["name"].upper()
+            if t_up == q_up or (q_cik and row["cik"].lstrip("0") == q_cik):
+                exact.append(row)
+            elif q_up in t_up or q_up in n_up:
+                partial.append(row)
+        hits = (exact + partial)[: max(1, min(limit, 50))]
+        now = utc_now_iso()
+        items, citations, md_lines = [], [], [f"# SEC Ticker/Exchange Lookup: {q}", ""]
+        for h in hits:
+            clean_name = sanitize_text(h["name"])[0]
+            url = f"https://www.sec.gov/edgar/browse/?CIK={h['cik']}"
+            item = {"cik": h["cik"], "ticker": h["ticker"], "name": clean_name, "exchange": h["exchange"], "url": url}
+            items.append(item)
+            citations.append(Citation(url=url, title=f"{h['ticker']} — {clean_name} ({h['exchange']})", fetched_at=now))
+            md_lines.append(f"- {h['ticker']} | {clean_name} | CIK {h['cik']} | {h['exchange']} | {url}")
+        md = "\n".join(md_lines)
+        return Envelope(
+            ok=True,
+            source="sec.company_filings",
+            fetched_at=now,
+            content_hash=sha256_text(md),
+            tokens_est=estimate_tokens(md),
+            latency_ms=int((time.monotonic() - t0) * 1000),
+            stage="sec_tickers_exchange",
+            citations=citations,
+            data={"query": q, "count": len(items), "items": items},
+            markdown=md,
+        ).finalize()
+    except Exception as exc:
+        return Envelope(ok=False, source="sec.company_filings", latency_ms=int((time.monotonic() - t0) * 1000), error=str(exc)).finalize()
+
+
+def sec_company_filings(ticker_or_cik: str, form: str | None = None, limit: int = 10, mode: str = "filings") -> Envelope:
+    if (mode or "filings").strip().lower() == "lookup":
+        return _sec_ticker_exchange_lookup(ticker_or_cik, limit=limit)
     t0 = time.monotonic()
     try:
         edgar = _init_edgar()

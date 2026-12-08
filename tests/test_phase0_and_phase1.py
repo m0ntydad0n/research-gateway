@@ -302,3 +302,33 @@ def test_reddit_public_arctic_shift_fallback_on_429(monkeypatch):
     monkeypatch.setattr("rgw.adapters.tier1.news_social.httpx.get", fake_get)
     env = social_reddit_public("pytest", subreddit="python")
     assert env.ok and env.stage == "arctic_shift_reddit" and env.data["count"] == 1
+
+
+def test_sec_company_tickers_exchange_lookup(monkeypatch):
+    from rgw.adapters.tier1 import company_finance as cf
+
+    cf._SEC_TICKERS_CACHE["rows"] = []
+    cf._SEC_TICKERS_CACHE["fetched_at"] = 0.0
+    seen_headers = {}
+
+    def fake_get(url, headers=None, **kw):
+        seen_headers.update(headers or {})
+        return httpx.Response(
+            200,
+            json={
+                "fields": ["cik", "name", "ticker", "exchange"],
+                "data": [
+                    [320193, "Apple Inc.", "AAPL", "Nasdaq"],
+                    [1477333, "Cloudflare, Inc.", "NET", "NYSE"],
+                ],
+            },
+            request=httpx.Request("GET", url),
+        )
+
+    monkeypatch.setattr("rgw.adapters.tier1.company_finance.httpx.get", fake_get)
+    env = cf.sec_company_filings("NET", mode="lookup")
+    assert env.ok and env.stage == "sec_tickers_exchange"
+    assert env.data["items"][0]["ticker"] == "NET"
+    assert env.data["items"][0]["exchange"] == "NYSE"
+    assert env.data["items"][0]["cik"] == "0001477333"
+    assert "@" in seen_headers.get("User-Agent", "")
