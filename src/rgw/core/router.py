@@ -35,6 +35,10 @@ from rgw.adapters.tier1.company_finance import (
     sec_full_text_search,
     sec_xbrl_facts,
 )
+from rgw.adapters.tier1.feeds_ai import (
+    ai_huggingface,
+    web_feed_read,
+)
 from rgw.adapters.tier1.news_social import (
     crypto_defillama,
     news_gdelt,
@@ -43,6 +47,13 @@ from rgw.adapters.tier1.news_social import (
     social_reddit_public,
     social_youtube_transcript,
     web_wayback_cdx,
+)
+from rgw.adapters.tier1.social_extended import (
+    social_reddit_search,
+    social_reddit_thread,
+    social_youtube_channel,
+    social_youtube_search,
+    social_youtube_video,
 )
 from rgw.adapters.tier1.tech_security import (
     github_issues_prs,
@@ -76,8 +87,16 @@ from rgw.recipes.workflows import (
 
 DEFAULT_COMPACT_MAX_CHARS = 5_400  # ~1,350-1,420 tokens incl. footer (<1,500 token default gate)
 
+
+def _is_preflight_unbilled_error(env: Envelope) -> bool:
+    """True only when a Tier-2 call failed locally before any billable upstream request was sent."""
+    if env.stage in ("param_error", "config_error"):
+        return True
+    err = (env.error or "").lower()
+    return "not configured" in err or err.startswith("unsupported ")
+
 SOURCES: dict[str, SourceSpec] = {
-    # --- Pack: web (5) ---
+    # --- Pack: web (7) ---
     "search.searxng": SourceSpec(
         id="search.searxng",
         pack="web",
@@ -93,30 +112,47 @@ SOURCES: dict[str, SourceSpec] = {
         pack="web",
         tier="tier2_paid",
         provider="exa",
-        summary="Exa AI search with inline highlights ($10/mo free = ~2.5k Lite/mo; $4/1k Lite)",
+        summary="Exa AI search with inline highlights + category/domain/date filters ($4/1k Lite)",
         estimated_cost_usd=0.004,
         default_ttl_s=3600,
-        params_schema={"query": "str", "limit": "int=10", "search_type": "lite|auto"},
+        params_schema={
+            "query": "str",
+            "limit": "int=10",
+            "search_type": "lite|auto",
+            "category": "company|publication|news|personal site|financial report|people|None",
+            "include_domains": "list[str]|None",
+            "exclude_domains": "list[str]|None",
+            "start_published_date": "YYYY-MM-DD|None",
+        },
     ),
     "search.brave": SourceSpec(
         id="search.brave",
         pack="web",
         tier="tier2_paid",
         provider="brave",
-        summary="Brave Search API independent index ($5/1k; ephemeral ttl=0 per ToS)",
+        summary="Brave Search API independent index (web, news, llm_context; $5/1k; ephemeral ttl=0 per ToS)",
         estimated_cost_usd=0.005,
         default_ttl_s=0,
-        params_schema={"query": "str", "limit": "int=10", "freshness": "str|None"},
+        params_schema={"query": "str", "limit": "int=10", "freshness": "str|None", "vertical": "web|news|llm_context"},
     ),
     "search.serper": SourceSpec(
         id="search.serper",
         pack="web",
         tier="tier2_paid",
         provider="serper",
-        summary="Serper Google Organic SERP + PAA + KG (2.5k free; $1/1k)",
+        summary="Serper Google multi-vertical SERP (search, places, maps, reviews, shopping, news, patents, scholar, autocomplete; $0.001-$0.003/call)",
         estimated_cost_usd=0.001,
         default_ttl_s=3600,
-        params_schema={"query": "str", "limit": "int=10", "gl": "us", "hl": "en"},
+        params_schema={
+            "query": "str",
+            "limit": "int=10",
+            "vertical": "search|places|maps|reviews|shopping|news|patents|scholar|autocomplete",
+            "gl": "us",
+            "hl": "en",
+            "tbs": "str|None",
+            "location": "str|None",
+            "cid": "str|None",
+        },
     ),
     "web.read": SourceSpec(
         id="web.read",
@@ -133,10 +169,20 @@ SOURCES: dict[str, SourceSpec] = {
         pack="web",
         tier="tier1_free",
         provider="local_extract",
-        summary="llms.txt + sitemap.xml docs scanner extracting top matching pages in parallel ($0)",
+        summary="llms.txt + sitemap.xml + same-origin HTML docs scanner extracting top matching pages ($0)",
         estimated_cost_usd=0.0,
         default_ttl_s=3600,
         params_schema={"url": "str", "query": "str", "max_pages": "int=5", "allow_subdomains": "bool=True"},
+    ),
+    "web.feed_read": SourceSpec(
+        id="web.feed_read",
+        pack="web",
+        tier="tier1_free",
+        provider="local_extract",
+        summary="SSRF-hardened RSS/Atom/Podcast/Substack/YouTube-channel XML feed reader with link discovery ($0)",
+        estimated_cost_usd=0.0,
+        default_ttl_s=1800,
+        params_schema={"url": "str", "limit": "int=15", "discover": "bool=True"},
     ),
     # --- Pack: company (7, Tier 1 $0) ---
     "sec.company_filings": SourceSpec(
@@ -194,31 +240,31 @@ SOURCES: dict[str, SourceSpec] = {
         pack="company",
         tier="tier1_free",
         provider="fred",
-        summary="FRED St. Louis Fed macroeconomic CSV time series, zero API key ($0)",
+        summary="FRED St. Louis Fed macroeconomic CSV time series with presets & date filters ($0)",
         estimated_cost_usd=0.0,
         default_ttl_s=21600,
-        params_schema={"series_id": "str", "limit": "int=24"},
+        params_schema={"series_id": "str (or preset: 10y|vix|sp500|cpi|unemployment|fedfunds|diesel|housing)", "limit": "int=24", "start_date": "YYYY-MM-DD|None", "end_date": "YYYY-MM-DD|None"},
     ),
     "jobs.ats_board": SourceSpec(
         id="jobs.ats_board",
         pack="company",
         tier="tier1_free",
         provider="ats_public",
-        summary="Public Greenhouse, Lever (US/EU), and Ashby job board postings JSON ($0)",
+        summary="Public Greenhouse, Lever (US/EU), Ashby, and SmartRecruiters job board postings JSON ($0)",
         estimated_cost_usd=0.0,
         default_ttl_s=3600,
-        params_schema={"ats": "greenhouse|lever|ashby", "board_slug": "str", "query": "str|None", "limit": "int=25"},
+        params_schema={"ats": "greenhouse|lever|ashby|smartrecruiters", "board_slug": "str", "query": "str|None", "limit": "int=25"},
     ),
-    # --- Pack: tech (6, Tier 1 $0) ---
+    # --- Pack: tech (8, Tier 1 $0) ---
     "intel.domain_rdap_dns_ct": SourceSpec(
         id="intel.domain_rdap_dns_ct",
         pack="tech",
         tier="tier1_free",
         provider="rdap_dns_ct",
-        summary="Domain RDAP registration + DNS A/AAAA/NS/MX/TXT + crt.sh CT subdomains ($0)",
+        summary="Domain RDAP + DNS + crt.sh CT subdomains + Tranco Top-1M rank ($0)",
         estimated_cost_usd=0.0,
         default_ttl_s=21600,
-        params_schema={"domain": "str", "include_ct": "bool=True"},
+        params_schema={"domain": "str", "include_ct": "bool=True", "include_tranco": "bool=True"},
     ),
     "github.repo_intel": SourceSpec(
         id="github.repo_intel",
@@ -235,10 +281,10 @@ SOURCES: dict[str, SourceSpec] = {
         pack="tech",
         tier="tier1_free",
         provider="github",
-        summary="GitHub repositories search sorted by stars/updated ($0)",
+        summary="GitHub repositories or code search ($0)",
         estimated_cost_usd=0.0,
         default_ttl_s=1800,
-        params_schema={"query": "str", "sort": "stars|updated", "limit": "int=10"},
+        params_schema={"query": "str", "sort": "stars|updated", "limit": "int=10", "scope": "repositories|code"},
     ),
     "github.issues_prs": SourceSpec(
         id="github.issues_prs",
@@ -265,20 +311,30 @@ SOURCES: dict[str, SourceSpec] = {
         pack="tech",
         tier="tier1_free",
         provider="pkg_registry",
-        summary="PyPI, npm, and Crates.io package version & license lookup ($0)",
+        summary="Package version/license lookup: PyPI, npm, Crates, Homebrew, and deps.dev (Go/Maven/RubyGems/NuGet) ($0)",
         estimated_cost_usd=0.0,
         default_ttl_s=3600,
-        params_schema={"ecosystem": "pypi|npm|crates", "name": "str"},
+        params_schema={"ecosystem": "pypi|npm|crates|go|maven|rubygems|nuget|homebrew|cask", "name": "str"},
     ),
     "security.cve_osv_kev": SourceSpec(
         id="security.cve_osv_kev",
         pack="tech",
         tier="tier1_free",
         provider="osv_nvd",
-        summary="OSV.dev package vulnerability or NVD CVE 2.0 advisory lookup ($0)",
+        summary="OSV.dev package vulns, NVD CVE 2.0, and CISA KEV catalog enrichment/search ($0)",
         estimated_cost_usd=0.0,
         default_ttl_s=3600,
-        params_schema={"query": "str (pkg or CVE-ID)", "ecosystem": "PyPI|npm|crates.io|None", "limit": "int=10"},
+        params_schema={"query": "str (pkg, CVE-ID, or keyword)", "ecosystem": "PyPI|npm|crates.io|None", "limit": "int=10", "kev_only": "bool=False"},
+    ),
+    "ai.huggingface": SourceSpec(
+        id="ai.huggingface",
+        pack="tech",
+        tier="tier1_free",
+        provider="huggingface",
+        summary="Hugging Face Hub models, datasets, spaces, and daily papers metadata ($0)",
+        estimated_cost_usd=0.0,
+        default_ttl_s=3600,
+        params_schema={"query": "str", "kind": "models|datasets|spaces|papers", "limit": "int=10", "sort": "downloads|likes|lastModified"},
     ),
     # --- Pack: academic (5, Tier 1 $0) ---
     "research.openalex": SourceSpec(
@@ -331,7 +387,7 @@ SOURCES: dict[str, SourceSpec] = {
         default_ttl_s=86400,
         params_schema={"topic": "str"},
     ),
-    # --- Pack: news (7, Tier 1 $0) ---
+    # --- Pack: news (12, Tier 1 $0) ---
     "web.wayback_cdx": SourceSpec(
         id="web.wayback_cdx",
         pack="news",
@@ -362,15 +418,65 @@ SOURCES: dict[str, SourceSpec] = {
         default_ttl_s=86400,
         params_schema={"video": "video_id_or_url", "lang": "en", "max_chars": "int=20000"},
     ),
+    "social.youtube_channel": SourceSpec(
+        id="social.youtube_channel",
+        pack="news",
+        tier="tier1_free",
+        provider="youtube",
+        summary="YouTube channel upload listing (videos/shorts/streams) via InnerTube ($0)",
+        estimated_cost_usd=0.0,
+        default_ttl_s=1800,
+        params_schema={"handle": "str", "tab": "videos|shorts|streams", "limit": "int=20", "max_pages": "int=5"},
+    ),
+    "social.youtube_video": SourceSpec(
+        id="social.youtube_video",
+        pack="news",
+        tier="tier1_free",
+        provider="youtube",
+        summary="YouTube exact video metadata (views, likes, length, publish date) ($0)",
+        estimated_cost_usd=0.0,
+        default_ttl_s=3600,
+        params_schema={"video": "video_id_or_url"},
+    ),
+    "social.youtube_search": SourceSpec(
+        id="social.youtube_search",
+        pack="news",
+        tier="tier1_free",
+        provider="youtube",
+        summary="YouTube keyword search via public results InnerTube JSON ($0)",
+        estimated_cost_usd=0.0,
+        default_ttl_s=900,
+        params_schema={"query": "str", "limit": "int=10"},
+    ),
     "social.reddit_public": SourceSpec(
         id="social.reddit_public",
         pack="news",
         tier="tier1_free",
-        provider="reddit_rss",
-        summary="Reddit public Atom RSS search/subreddit feed ($0)",
+        provider="reddit_archive",
+        summary="Reddit public archive search via PullPush with Arctic Shift 429 fallback ($0)",
         estimated_cost_usd=0.0,
         default_ttl_s=900,
         params_schema={"query": "str", "subreddit": "str|None", "limit": "int=10"},
+    ),
+    "social.reddit_search": SourceSpec(
+        id="social.reddit_search",
+        pack="news",
+        tier="tier1_free",
+        provider="reddit_oauth",
+        summary="Read-only Reddit OAuth2 search/subreddit listing with Arctic Shift archive fallback ($0)",
+        estimated_cost_usd=0.0,
+        default_ttl_s=900,
+        params_schema={"query": "str=", "subreddit": "str|None", "sort": "relevance|hot|new|top|rising", "time_filter": "all|hour|day|week|month|year", "limit": "int=15"},
+    ),
+    "social.reddit_thread": SourceSpec(
+        id="social.reddit_thread",
+        pack="news",
+        tier="tier1_free",
+        provider="reddit_oauth",
+        summary="Read-only Reddit post + comment tree via OAuth2 with Arctic Shift archive fallback ($0)",
+        estimated_cost_usd=0.0,
+        default_ttl_s=1800,
+        params_schema={"post": "post_id_or_url", "comment_limit": "int=30", "sort": "top|best|new|controversial"},
     ),
     "social.bluesky": SourceSpec(
         id="social.bluesky",
@@ -465,6 +571,7 @@ ADAPTER_HANDLERS: dict[str, Callable[..., Envelope]] = {
     "macro.fred": macro_fred,
     "jobs.ats_board": jobs_ats_board,
     "web.docs_scan": web_docs_scan,
+    "web.feed_read": web_feed_read,
     "intel.domain_rdap_dns_ct": intel_domain_rdap_dns_ct,
     "github.repo_intel": github_repo_intel,
     "github.search": github_search,
@@ -472,6 +579,7 @@ ADAPTER_HANDLERS: dict[str, Callable[..., Envelope]] = {
     "hn.search": hn_search,
     "registry.package": registry_package,
     "security.cve_osv_kev": security_cve_osv_kev,
+    "ai.huggingface": ai_huggingface,
     "research.openalex": research_openalex,
     "research.arxiv": research_arxiv,
     "research.pubmed": research_pubmed,
@@ -480,7 +588,12 @@ ADAPTER_HANDLERS: dict[str, Callable[..., Envelope]] = {
     "web.wayback_cdx": web_wayback_cdx,
     "news.gdelt": news_gdelt,
     "social.youtube_transcript": social_youtube_transcript,
+    "social.youtube_channel": social_youtube_channel,
+    "social.youtube_video": social_youtube_video,
+    "social.youtube_search": social_youtube_search,
     "social.reddit_public": social_reddit_public,
+    "social.reddit_search": social_reddit_search,
+    "social.reddit_thread": social_reddit_thread,
     "social.bluesky": social_bluesky,
     "crypto.defillama": crypto_defillama,
     "prediction.polymarket": prediction_polymarket,
@@ -513,11 +626,12 @@ RECIPES: dict[str, dict[str, Any]] = {
 
 def _coerce_kwargs(fn: Callable[..., Any], params: dict[str, Any]) -> dict[str, Any]:
     sig = inspect.signature(fn)
-    accepted = {k: v for k, v in params.items() if k in sig.parameters}
+    has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+    accepted = dict(params) if has_varkw else {k: v for k, v in params.items() if k in sig.parameters}
     # Basic scalar coercion for CLI/querystring string values
     coerced: dict[str, Any] = {}
     for k, v in accepted.items():
-        if isinstance(v, str):
+        if isinstance(v, str) and k in sig.parameters:
             ann = str(sig.parameters[k].annotation)
             if "int" in ann and v.lstrip("-").isdigit():
                 coerced[k] = int(v)
@@ -646,8 +760,16 @@ class Gateway:
         allow_paid: bool = False,
         run_id: str | None = None,
         ledger_path: pathlib.Path | str | None = None,
+        extra_params: dict[str, Any] | None = None,
     ) -> Envelope:
+        extra = {k: v for k, v in (extra_params or {}).items() if v is not None}
         if self.daemon_url:
+            if extra and provider != "auto":
+                p_remote = {"query": query, "limit": limit, "categories": categories, **extra}
+                if time_range:
+                    p_remote["time_range"] = time_range
+                env = self._remote_operation(f"call/search.{provider.lower()}", p_remote, allow_paid=allow_paid, no_cache=no_cache, run_id=run_id)
+                return self._finalize_envelope(env, ledger_path=ledger_path)
             r = httpx.get(
                 f"{self.daemon_url.rstrip('/')}/v1/search",
                 params={
@@ -669,7 +791,7 @@ class Gateway:
         is_auto = provider == "auto"
         candidates = self._auto_search_candidates(allow_paid) if is_auto else [provider.lower()]
         rid = run_id or os.environ.get("RGW_RUN_ID", "").strip() or self.run_id
-        params = {"query": query, "limit": limit, "categories": categories, "time_range": time_range}
+        params = {"query": query, "limit": limit, "categories": categories, "time_range": time_range, **extra}
         last_error_env: Envelope | None = None
 
         for chosen in candidates:
@@ -686,13 +808,19 @@ class Gateway:
 
             res_id: int | None = None
             if spec.tier == "tier2_paid":
+                est_usd = spec.estimated_cost_usd
+                if chosen == "serper":
+                    sv = str(extra.get("vertical") or "search").strip().lower()
+                    est_usd = 0.003 if sv == "maps" else (0.002 if sv == "shopping" else 0.001)
+                elif chosen == "exa" and str(extra.get("search_type") or "lite").strip().lower() != "lite":
+                    est_usd = 0.007
                 try:
                     res_id = self.ledger.reserve(
                         run_id=rid,
                         source=source_id,
                         provider=spec.provider,
                         tier=spec.tier,
-                        estimated_usd=spec.estimated_cost_usd,
+                        estimated_usd=est_usd,
                         allow_paid=allow_paid,
                     )
                 except (BudgetExceededError, ProviderCircuitOpenError) as exc:
@@ -706,11 +834,14 @@ class Gateway:
                 if chosen == "searxng":
                     env = search_searxng(query, limit=limit, categories=categories, time_range=time_range)
                 elif chosen == "exa":
-                    env = search_exa(query, limit=limit)
+                    ek = _coerce_kwargs(search_exa, extra)
+                    env = search_exa(query, limit=limit, **ek)
                 elif chosen == "brave":
-                    env = search_brave(query, limit=limit)
+                    bk = _coerce_kwargs(search_brave, extra)
+                    env = search_brave(query, limit=limit, **bk)
                 elif chosen == "serper":
-                    env = search_serper(query, limit=limit)
+                    sk = _coerce_kwargs(search_serper, extra)
+                    env = search_serper(query, limit=limit, **sk)
                 else:
                     raise ValueError(f"Unsupported search provider: {chosen!r}")
             except PaymentRequiredError as exc:
@@ -728,9 +859,12 @@ class Gateway:
                     continue
                 return last_error_env
 
-            if res_id is not None and env.ok:
-                paid = env.cost_usd > 0
-                self.ledger.settle(res_id, actual_usd=env.cost_usd if paid else 0.0, http_status=200 if env.ok else 500, release=not paid)
+            if res_id is not None:
+                if env.ok:
+                    paid = env.cost_usd > 0
+                    self.ledger.settle(res_id, actual_usd=env.cost_usd if paid else 0.0, http_status=200, release=not paid)
+                elif _is_preflight_unbilled_error(env):
+                    self.ledger.settle(res_id, actual_usd=0.0, http_status=400, release=True)
 
             if env.ok:
                 env = annotate_envelope_tiers(env)
@@ -806,9 +940,12 @@ class Gateway:
                 error=str(exc),
             ).finalize()
 
-        if res_id is not None and env.ok:
-            paid_used = env.tier == "tier2_paid"
-            self.ledger.settle(res_id, actual_usd=env.cost_usd if paid_used else 0.0, http_status=200 if env.ok else 500, release=not paid_used)
+        if res_id is not None:
+            if env.ok:
+                paid_used = env.tier == "tier2_paid"
+                self.ledger.settle(res_id, actual_usd=env.cost_usd if paid_used else 0.0, http_status=200, release=not paid_used)
+            elif env.tier != "tier2_paid" or _is_preflight_unbilled_error(env):
+                self.ledger.settle(res_id, actual_usd=0.0, http_status=400, release=True)
 
         env = annotate_envelope_tiers(env)
         ttl = SOURCES["web.read"].default_ttl_s if env.ok else (60 if env.stage == "ssrf_guard" else 0)
@@ -866,6 +1003,7 @@ class Gateway:
             )
         if source_id.startswith("search."):
             prov = source_id.split(".", 1)[1]
+            extra_keys = {k: v for k, v in p.items() if k not in ("query", "limit", "categories", "time_range")}
             return self.search(
                 str(p.get("query", "")),
                 provider=prov,
@@ -876,6 +1014,7 @@ class Gateway:
                 allow_paid=allow_paid,
                 run_id=run_id,
                 ledger_path=ledger_path,
+                extra_params=extra_keys,
             )
 
         if self.daemon_url:
@@ -935,9 +1074,12 @@ class Gateway:
                 self.ledger.settle(res_id, actual_usd=0.0, http_status=400, release=True)
             return Envelope(ok=False, source=source_id, tier=spec.tier, stage="param_error", error=str(exc)).finalize()
 
-        if res_id is not None and env.ok:
-            paid = env.cost_usd > 0
-            self.ledger.settle(res_id, actual_usd=env.cost_usd if paid else 0.0, http_status=200 if env.ok else 500, release=not paid)
+        if res_id is not None:
+            if env.ok:
+                paid = env.cost_usd > 0
+                self.ledger.settle(res_id, actual_usd=env.cost_usd if paid else 0.0, http_status=200, release=not paid)
+            elif _is_preflight_unbilled_error(env):
+                self.ledger.settle(res_id, actual_usd=0.0, http_status=400, release=True)
 
         env = self._apply_compact_spill(env, max_chars=max_chars)
         env = annotate_envelope_tiers(env)
@@ -1003,6 +1145,7 @@ class Gateway:
             "twitterapi_io": bool(load_env_key("TWITTERAPI_IO_KEY")),
             "firecrawl": bool(load_env_key("FIRECRAWL_API_KEY")),
             "agentapigate": bool(load_env_key("AGENTAPIGATE_API_KEY")),
+            "reddit_oauth": bool(load_env_key("REDDIT_CLIENT_ID") and load_env_key("REDDIT_CLIENT_SECRET")),
         }
         tier1_count = sum(1 for s in SOURCES.values() if s.tier == "tier1_free")
         tier2_count = sum(1 for s in SOURCES.values() if s.tier == "tier2_paid")

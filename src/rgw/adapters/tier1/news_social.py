@@ -181,22 +181,31 @@ def social_youtube_transcript(video: str, lang: str = "en", max_chars: int = 200
 
 
 def social_reddit_public(query: str, subreddit: str | None = None, limit: int = 10) -> Envelope:
-    """Fetch Reddit discussions via PullPush public index with Arctic Shift subreddit fallback ($0)."""
+    """Fetch Reddit discussions via PullPush public index with Arctic Shift fallback on 429/error/empty ($0)."""
     t0 = time.monotonic()
     now = utc_now_iso()
     sub = subreddit.strip().removeprefix("r/") if subreddit else None
     try:
+        rows: list[dict[str, Any]] = []
+        stage = "pullpush_reddit"
         params: dict[str, Any] = {"size": min(25, limit), "sort": "desc", "sort_type": "score"}
         if query:
             params["q"] = query
         if sub:
             params["subreddit"] = sub
-        r = httpx.get("https://api.pullpush.io/reddit/search/submission/", params=params, headers=UA, timeout=15.0)
-        r.raise_for_status()
-        rows = (r.json().get("data") or [])[:limit]
-        stage = "pullpush_reddit"
-        if not rows and sub:
-            r2 = httpx.get("https://arctic-shift.photon-reddit.com/api/posts/search", params={"subreddit": sub, "limit": limit}, headers=UA, timeout=12.0)
+        try:
+            r = httpx.get("https://api.pullpush.io/reddit/search/submission/", params=params, headers=UA, timeout=15.0)
+            if r.status_code == 200:
+                rows = (r.json().get("data") or [])[:limit]
+        except Exception:
+            rows = []
+        if not rows and (sub or query):
+            as_params: dict[str, Any] = {"limit": limit, "sort": "desc"}
+            if sub:
+                as_params["subreddit"] = sub
+            if query:
+                as_params["title"] = query
+            r2 = httpx.get("https://arctic-shift.photon-reddit.com/api/posts/search", params=as_params, headers=UA, timeout=12.0)
             if r2.status_code == 200:
                 rows = (r2.json().get("data") or [])[:limit]
                 stage = "arctic_shift_reddit"

@@ -28,13 +28,13 @@ from rgw.server.mcp_server import describe_source, discover_sources, mcp
 
 def test_catalog_and_discovery(tmp_path: pathlib.Path):
     gw = Gateway(state_dir=tmp_path, daemon_url="")
-    assert len(SOURCES) == 37
+    assert len(SOURCES) == 44
     assert len(RECIPES) == 4
-    assert len(gw.discover(pack="web")) == 6
+    assert len(gw.discover(pack="web")) == 7
     assert len(gw.discover(pack="company")) == 7
-    assert len(gw.discover(pack="tech")) == 7
+    assert len(gw.discover(pack="tech")) == 8
     assert len(gw.discover(pack="academic")) == 5
-    assert len(gw.discover(pack="news")) == 7
+    assert len(gw.discover(pack="news")) == 12
     assert len(gw.discover(pack="x")) == 4
     assert any(s.id == "sec.company_filings" for s in gw.discover(query="edgar"))
     assert any(s.id == "web.docs_scan" for s in gw.discover(query="llms.txt"))

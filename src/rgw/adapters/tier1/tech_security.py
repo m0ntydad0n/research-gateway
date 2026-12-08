@@ -17,12 +17,14 @@ import os
 import re
 import subprocess
 import time
+import urllib.parse
 import xml.etree.ElementTree as ET
 from typing import Any
 from urllib.parse import urljoin, urlparse
 
 import dns.resolver
 import httpx
+from bs4 import BeautifulSoup
 
 from rgw.core.models import Citation, Envelope, estimate_tokens, sha256_text, utc_now_iso
 from rgw.core.sanitizer import sanitize_markdown, sanitize_text
@@ -50,7 +52,7 @@ def _gh_headers() -> dict[str, str]:
     return hdrs
 
 
-def intel_domain_rdap_dns_ct(domain: str, include_ct: bool = True) -> Envelope:
+def intel_domain_rdap_dns_ct(domain: str, include_ct: bool = True, include_tranco: bool = True) -> Envelope:
     t0 = time.monotonic()
     dom = domain.strip().lower().removeprefix("https://").removeprefix("http://").split("/")[0]
     now = utc_now_iso()
@@ -93,6 +95,20 @@ def intel_domain_rdap_dns_ct(domain: str, include_ct: bool = True) -> Envelope:
         except Exception:
             pass
 
+    tranco_rank: int | None = None
+    tranco_date: str | None = None
+    if include_tranco:
+        try:
+            rt = httpx.get(f"https://tranco-list.eu/api/ranks/domain/{dom}", timeout=4.0)
+            if rt.status_code == 200:
+                ranks = rt.json().get("ranks") or []
+                if ranks:
+                    latest_tr = sorted(ranks, key=lambda x: str(x.get("date") or ""))[-1]
+                    tranco_rank = latest_tr.get("rank")
+                    tranco_date = latest_tr.get("date")
+        except Exception:
+            pass
+
     md_lines = [
         f"# Domain Intel: {dom}",
         f"RDAP registered: {rdap_info.get('registration')} | expires: {rdap_info.get('expiration')}",
@@ -100,6 +116,8 @@ def intel_domain_rdap_dns_ct(domain: str, include_ct: bool = True) -> Envelope:
         f"NS: {', '.join(dns_records.get('NS') or [])}",
         f"MX: {', '.join(dns_records.get('MX') or [])}",
     ]
+    if tranco_rank is not None:
+        md_lines.append(f"Tranco Top-1M rank: #{tranco_rank} ({tranco_date})")
     if subdomains:
         md_lines.append(f"CT subdomains ({len(subdomains)} shown): {', '.join(subdomains[:15])}")
     md = "\n".join(md_lines)
@@ -112,9 +130,27 @@ def intel_domain_rdap_dns_ct(domain: str, include_ct: bool = True) -> Envelope:
         latency_ms=int((time.monotonic() - t0) * 1000),
         stage="rdap_dns_ct",
         citations=[Citation(url=f"https://rdap.org/domain/{dom}", title=f"RDAP/DNS: {dom}", fetched_at=now)],
-        data={"domain": dom, "rdap": rdap_info, "dns": dns_records, "ct_subdomains": subdomains},
+        data={"domain": dom, "rdap": rdap_info, "dns": dns_records, "tranco_rank": tranco_rank, "tranco_date": tranco_date, "ct_subdomains": subdomains},
         markdown=md,
     ).finalize()
+
+
+def _gh_get_same_host(url: str, *, headers: dict[str, str], params: dict[str, Any] | None = None, timeout: float = 15.0) -> httpx.Response:
+    """Follow up to 3 same-host HTTPS redirects on api.github.com (handles moved/renamed repos safely)."""
+    current = url
+    cur_params = params
+    for _ in range(4):
+        r = httpx.get(current, params=cur_params, headers=headers, timeout=timeout, follow_redirects=False)
+        if r.status_code in (301, 302, 303, 307, 308) and r.headers.get("location"):
+            nxt = urljoin(current, r.headers["location"])
+            parsed = urlparse(nxt)
+            if parsed.scheme != "https" or (parsed.hostname or "").lower() != "api.github.com":
+                raise RuntimeError(f"Refused off-host GitHub API redirect to {parsed.hostname!r}")
+            current = nxt
+            cur_params = None
+            continue
+        return r
+    raise RuntimeError("Exceeded max GitHub API redirects")
 
 
 def github_repo_intel(repo: str) -> Envelope:
@@ -123,11 +159,12 @@ def github_repo_intel(repo: str) -> Envelope:
     now = utc_now_iso()
     try:
         hdrs = _gh_headers()
-        r = httpx.get(f"https://api.github.com/repos/{slug}", headers=hdrs, timeout=15.0)
+        r = _gh_get_same_host(f"https://api.github.com/repos/{slug}", headers=hdrs, timeout=15.0)
         r.raise_for_status()
         d = r.json()
+        canonical_slug = d.get("full_name") or slug
         rels = []
-        rr = httpx.get(f"https://api.github.com/repos/{slug}/releases", params={"per_page": 5}, headers=hdrs, timeout=10.0)
+        rr = _gh_get_same_host(f"https://api.github.com/repos/{canonical_slug}/releases", params={"per_page": 5}, headers=hdrs, timeout=10.0)
         if rr.status_code == 200:
             rels = [{"tag": x.get("tag_name"), "published": (x.get("published_at") or "")[:10], "name": sanitize_text(x.get("name") or "")[0]} for x in rr.json()]
         desc = sanitize_text(d.get("description") or "")[0]
@@ -169,10 +206,45 @@ def github_repo_intel(repo: str) -> Envelope:
         return Envelope(ok=False, source="github.repo_intel", latency_ms=int((time.monotonic() - t0) * 1000), error=str(exc)).finalize()
 
 
-def github_search(query: str, sort: str = "stars", limit: int = 10) -> Envelope:
+def github_search(query: str, sort: str = "stars", limit: int = 10, scope: str = "repositories") -> Envelope:
     t0 = time.monotonic()
     now = utc_now_iso()
+    sc = (scope or "repositories").strip().lower()
     try:
+        if sc == "code":
+            hdrs = {**_gh_headers(), "Accept": "application/vnd.github.text-match+json"}
+            r = httpx.get(
+                "https://api.github.com/search/code",
+                params={"q": query, "per_page": min(30, limit)},
+                headers=hdrs,
+                timeout=15.0,
+            )
+            r.raise_for_status()
+            raw = r.json()
+            items, citations, md_lines = [], [], [f"# GitHub Code Search: {query}", ""]
+            for x in (raw.get("items") or [])[:limit]:
+                repo_name = (x.get("repository") or {}).get("full_name") or ""
+                fpath = x.get("path") or ""
+                url = x.get("html_url") or ""
+                frags = [m.get("fragment") or "" for m in (x.get("text_matches") or [])[:2]]
+                snippet = sanitize_text(" ... ".join(" ".join(f.split()) for f in frags if f))[0][:220]
+                rec = {"repo": repo_name, "path": fpath, "name": x.get("name"), "snippet": snippet, "url": url}
+                items.append(rec)
+                citations.append(Citation(url=url, title=f"{repo_name}:{fpath}", fetched_at=now, snippet=snippet))
+                md_lines.append(f"- {repo_name}:{fpath} — {url}" + (f"\n  {snippet}" if snippet else ""))
+            md = "\n".join(md_lines)
+            return Envelope(
+                ok=True,
+                source="github.search",
+                fetched_at=now,
+                content_hash=sha256_text(md),
+                tokens_est=estimate_tokens(md),
+                latency_ms=int((time.monotonic() - t0) * 1000),
+                stage="github_code_search",
+                citations=citations,
+                data={"query": query, "scope": "code", "total_count": raw.get("total_count", len(items)), "items": items},
+                markdown=md,
+            ).finalize()
         r = httpx.get(
             "https://api.github.com/search/repositories",
             params={"q": query, "sort": sort, "per_page": min(30, limit)},
@@ -206,7 +278,7 @@ def github_search(query: str, sort: str = "stars", limit: int = 10) -> Envelope:
             latency_ms=int((time.monotonic() - t0) * 1000),
             stage="github_api",
             citations=citations,
-            data={"query": query, "total_count": raw.get("total_count", len(items)), "items": items},
+            data={"query": query, "scope": "repositories", "total_count": raw.get("total_count", len(items)), "items": items},
             markdown=md,
         ).finalize()
     except Exception as exc:
@@ -599,13 +671,45 @@ def web_docs_scan(
             except Exception:
                 pass
 
+        # Step 3: Bounded same-origin HTML link crawl fallback when /llms.txt and /sitemap.xml are absent
+        if not candidates:
+            _STATIC_EXT = (".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".ico", ".css", ".js", ".woff", ".woff2", ".ttf", ".zip", ".tar", ".gz")
+            try:
+                r_home = safe_fetch(url, headers={"Accept": "text/html, application/xhtml+xml;q=0.9"}, timeout=12.0, max_bytes=_DOCS_INDEX_MAX_BYTES)
+                if r_home.status_code == 200:
+                    soup = BeautifulSoup(r_home.text, "html.parser")
+                    seen_h: set[str] = set()
+                    for a in soup.find_all("a", href=True):
+                        href = str(a.get("href") or "").strip()
+                        if not href or href.startswith(("#", "mailto:", "javascript:", "data:")):
+                            continue
+                        abs_u = urljoin(r_home.url, href).split("#", 1)[0]
+                        if urlparse(abs_u).path.lower().endswith(_STATIC_EXT):
+                            continue
+                        if not _is_allowed_doc_url(abs_u, host, allow_subdomains):
+                            dropped_off_origin += 1
+                            continue
+                        if abs_u in seen_h:
+                            continue
+                        seen_h.add(abs_u)
+                        title_txt = sanitize_text(" ".join(a.get_text(" ", strip=True).split()))[0][:140] or urlparse(abs_u).path
+                        candidates.append({"url": abs_u, "title": title_txt})
+                        if len(candidates) >= 400:
+                            break
+                    if candidates:
+                        index_source = "html_links"
+            except SSRFBlockedError:
+                raise
+            except Exception:
+                pass
+
         if not candidates:
             return Envelope(
                 ok=False,
                 source="web.docs_scan",
                 latency_ms=int((time.monotonic() - t0) * 1000),
                 stage="index_not_found",
-                error=f"No valid /llms.txt or /sitemap.xml index found for {origin}",
+                error=f"No valid /llms.txt, /sitemap.xml, or same-origin HTML links found for {origin}",
             ).finalize()
 
         ranked = _rank_doc_candidates(candidates, query)
@@ -670,6 +774,58 @@ def web_docs_scan(
         return Envelope(ok=False, source="web.docs_scan", latency_ms=int((time.monotonic() - t0) * 1000), error=str(exc)).finalize()
 
 
+_DEPS_DEV_SYSTEMS: dict[str, str] = {
+    "go": "go",
+    "golang": "go",
+    "maven": "maven",
+    "java": "maven",
+    "rubygems": "rubygems",
+    "ruby": "rubygems",
+    "nuget": "nuget",
+    "dotnet": "nuget",
+    "pypi": "pypi",
+    "npm": "npm",
+    "crates": "cargo",
+    "cargo": "cargo",
+    "rust": "cargo",
+}
+
+
+def _fetch_deps_dev(system: str, pkg: str) -> dict[str, Any]:
+    enc_pkg = urllib.parse.quote(pkg, safe="")
+    r = httpx.get(f"https://api.deps.dev/v3/systems/{system}/packages/{enc_pkg}", timeout=15.0)
+    r.raise_for_status()
+    raw = r.json()
+    versions = raw.get("versions") or []
+    default_v = next((v for v in versions if v.get("isDefault")), versions[-1] if versions else {})
+    ver_str = (default_v.get("versionKey") or {}).get("version") or ""
+    licenses: list[str] = []
+    advisories: list[str] = []
+    links: dict[str, str] = {}
+    if ver_str:
+        enc_v = urllib.parse.quote(ver_str, safe="")
+        rv = httpx.get(f"https://api.deps.dev/v3/systems/{system}/packages/{enc_pkg}/versions/{enc_v}", timeout=15.0)
+        if rv.status_code == 200:
+            vd = rv.json()
+            licenses = [x for x in (vd.get("licenses") or []) if isinstance(x, str)]
+            advisories = [str(a.get("id")) for a in (vd.get("advisoryKeys") or []) if isinstance(a, dict) and a.get("id")]
+            for lk in vd.get("links") or []:
+                if lk.get("label") and lk.get("url"):
+                    links[str(lk["label"]).lower()] = str(lk["url"])
+    home = links.get("homepage") or links.get("source_repo") or f"https://deps.dev/{system}/{enc_pkg}"
+    return {
+        "ecosystem": system,
+        "name": pkg,
+        "version": ver_str,
+        "summary": f"deps.dev metadata ({len(versions)} versions, {len(advisories)} advisories)",
+        "license": ", ".join(licenses) if licenses else None,
+        "advisories": advisories,
+        "published_at": default_v.get("publishedAt"),
+        "home_page": home,
+        "deps_dev_url": f"https://deps.dev/{system}/{enc_pkg}",
+    }
+
+
 def registry_package(ecosystem: str, name: str) -> Envelope:
     t0 = time.monotonic()
     eco = ecosystem.strip().lower()
@@ -717,9 +873,32 @@ def registry_package(ecosystem: str, name: str) -> Envelope:
                 "downloads": c.get("downloads"),
                 "home_page": f"https://crates.io/crates/{pkg}",
             }
+        elif eco in ("homebrew", "brew", "homebrew_cask", "cask"):
+            is_cask = eco in ("homebrew_cask", "cask")
+            kind = "cask" if is_cask else "formula"
+            url = f"https://formulae.brew.sh/api/{kind}/{pkg}.json"
+            r = httpx.get(url, timeout=15.0)
+            r.raise_for_status()
+            b = r.json()
+            analytics = b.get("analytics") or {}
+            inst = analytics.get("install") or {}
+            ver = b.get("version") if is_cask else ((b.get("versions") or {}).get("stable") or "")
+            data = {
+                "ecosystem": f"homebrew_{kind}",
+                "name": b.get("token") if is_cask else b.get("name"),
+                "version": ver,
+                "summary": sanitize_text(b.get("desc") or "")[0],
+                "license": b.get("license"),
+                "installs_30d": (inst.get("30d") or {}).get(pkg),
+                "installs_90d": (inst.get("90d") or {}).get(pkg),
+                "installs_365d": (inst.get("365d") or {}).get(pkg),
+                "home_page": b.get("homepage") or f"https://formulae.brew.sh/{kind}/{pkg}",
+            }
+        elif eco in ("go", "golang", "maven", "java", "rubygems", "ruby", "nuget", "dotnet"):
+            data = _fetch_deps_dev(_DEPS_DEV_SYSTEMS[eco], pkg)
         else:
-            raise ValueError(f"Unsupported ecosystem: {ecosystem!r} (use pypi | npm | crates)")
-        md = f"# Package: {data['name']} ({data['ecosystem']} {data['version']})\n{data.get('summary','')}\nURL: {data['home_page']}"
+            raise ValueError(f"Unsupported ecosystem: {ecosystem!r} (use pypi | npm | crates | go | maven | rubygems | nuget | homebrew | cask)")
+        md = f"# Package: {data['name']} ({data['ecosystem']} {data['version']})\n{data.get('summary','')}\nLicense: {data.get('license') or 'unknown'}\nURL: {data['home_page']}"
         return Envelope(
             ok=True,
             source="registry.package",
@@ -736,25 +915,93 @@ def registry_package(ecosystem: str, name: str) -> Envelope:
         return Envelope(ok=False, source="registry.package", latency_ms=int((time.monotonic() - t0) * 1000), error=str(exc)).finalize()
 
 
-def security_cve_osv_kev(query: str, ecosystem: str | None = None, limit: int = 10) -> Envelope:
-    """Query OSV.dev (when ecosystem given) or NVD CVE 2.0 API (for CVE ID or keyword)."""
+_CISA_KEV_URL = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
+_CISA_KEV_CACHE: tuple[float, dict[str, dict[str, Any]]] | None = None
+_CISA_KEV_TTL_S = 3600.0
+
+
+def _load_cisa_kev() -> dict[str, dict[str, Any]]:
+    """Load CISA KEV catalog keyed by uppercase CVE ID (1-hour in-process cache; fails open to empty dict)."""
+    global _CISA_KEV_CACHE
+    now_m = time.monotonic()
+    if _CISA_KEV_CACHE is not None and (now_m - _CISA_KEV_CACHE[0]) < _CISA_KEV_TTL_S:
+        return _CISA_KEV_CACHE[1]
+    try:
+        r = httpx.get(_CISA_KEV_URL, headers={"User-Agent": "rgw-research/0.1"}, timeout=12.0)
+        r.raise_for_status()
+        by_cve: dict[str, dict[str, Any]] = {}
+        for row in r.json().get("vulnerabilities") or []:
+            cid = str(row.get("cveID") or "").upper()
+            if cid:
+                by_cve[cid] = row
+        _CISA_KEV_CACHE = (now_m, by_cve)
+        return by_cve
+    except Exception:
+        return _CISA_KEV_CACHE[1] if _CISA_KEV_CACHE is not None else {}
+
+
+def security_cve_osv_kev(query: str, ecosystem: str | None = None, limit: int = 10, kev_only: bool = False) -> Envelope:
+    """Query OSV.dev (when ecosystem given), CISA KEV catalog (kev_only=True), or NVD CVE 2.0 API enriched with CISA KEV."""
     t0 = time.monotonic()
     now = utc_now_iso()
     q = query.strip()
     try:
         items, citations = [], []
-        if ecosystem:
+        kev_map = _load_cisa_kev()
+        if kev_only:
+            ql = q.lower()
+            matched_kev = [
+                row for cid, row in kev_map.items()
+                if not ql
+                or ql in cid.lower()
+                or ql in str(row.get("vendorProject") or "").lower()
+                or ql in str(row.get("product") or "").lower()
+                or ql in str(row.get("vulnerabilityName") or "").lower()
+                or ql in str(row.get("shortDescription") or "").lower()
+            ]
+            matched_kev.sort(key=lambda r: str(r.get("dateAdded") or ""), reverse=True)
+            md_lines = [f"# CISA KEV Catalog: {q or 'Latest'} ({min(len(matched_kev), limit)} of {len(matched_kev)} shown)", ""]
+            for row in matched_kev[:limit]:
+                cid = str(row.get("cveID") or "")
+                name = sanitize_text(str(row.get("vulnerabilityName") or ""))[0]
+                desc = sanitize_text(str(row.get("shortDescription") or ""))[0][:240]
+                url = f"https://nvd.nist.gov/vuln/detail/{cid}"
+                rec = {
+                    "id": cid,
+                    "vendor": row.get("vendorProject"),
+                    "product": row.get("product"),
+                    "name": name,
+                    "in_cisa_kev": True,
+                    "kev_date_added": row.get("dateAdded"),
+                    "kev_due_date": row.get("dueDate"),
+                    "kev_ransomware": row.get("knownRansomwareCampaignUse"),
+                    "summary": desc,
+                    "url": url,
+                }
+                items.append(rec)
+                citations.append(Citation(url=url, title=f"{cid} (CISA KEV): {name}", fetched_at=now, snippet=desc))
+                md_lines.append(f"- {cid} [KEV added {rec['kev_date_added']} | due {rec['kev_due_date']}]: {rec['vendor']} {rec['product']} — {name} — {url}")
+            stage = "cisa_kev"
+        elif ecosystem:
             r = httpx.post("https://api.osv.dev/v1/query", json={"package": {"name": q, "ecosystem": ecosystem}}, timeout=15.0)
             r.raise_for_status()
             vulns = (r.json().get("vulns") or [])[:limit]
             md_lines = [f"# OSV Vulnerabilities: {ecosystem}/{q} ({len(vulns)} shown)", ""]
             for v in vulns:
                 vid = v.get("id", "")
+                aliases = v.get("aliases") or []
+                kev_hit = kev_map.get(vid.upper()) or next((kev_map[a.upper()] for a in aliases if a.upper() in kev_map), None)
                 summ = sanitize_text(v.get("summary") or (v.get("details") or "")[:180])[0]
                 url = f"https://osv.dev/vulnerability/{vid}"
-                items.append({"id": vid, "aliases": v.get("aliases") or [], "summary": summ, "modified": v.get("modified"), "url": url})
+                rec = {"id": vid, "aliases": aliases, "in_cisa_kev": kev_hit is not None, "summary": summ, "modified": v.get("modified"), "url": url}
+                if kev_hit:
+                    rec["kev_date_added"] = kev_hit.get("dateAdded")
+                    rec["kev_due_date"] = kev_hit.get("dueDate")
+                    rec["kev_ransomware"] = kev_hit.get("knownRansomwareCampaignUse")
+                items.append(rec)
                 citations.append(Citation(url=url, title=vid, fetched_at=now, snippet=summ))
-                md_lines.append(f"- {vid} ({', '.join(v.get('aliases') or [])}): {summ} — {url}")
+                kev_badge = " [CISA KEV]" if kev_hit else ""
+                md_lines.append(f"- {vid}{kev_badge} ({', '.join(aliases)}): {summ} — {url}")
             stage = "osv_dev"
         else:
             params = {"cveId": q.upper()} if q.upper().startswith("CVE-") else {"keywordSearch": q, "resultsPerPage": limit}
@@ -765,13 +1012,20 @@ def security_cve_osv_kev(query: str, ecosystem: str | None = None, limit: int = 
             for row in vulns:
                 c = row.get("cve") or {}
                 cid = c.get("id", "")
+                kev_hit = kev_map.get(cid.upper())
                 descs = c.get("descriptions") or []
                 en = next((d.get("value") for d in descs if d.get("lang") == "en"), "")
                 summ = sanitize_text(en[:260])[0]
                 url = f"https://nvd.nist.gov/vuln/detail/{cid}"
-                items.append({"id": cid, "published": (c.get("published") or "")[:10], "summary": summ, "url": url})
+                rec = {"id": cid, "published": (c.get("published") or "")[:10], "in_cisa_kev": kev_hit is not None, "summary": summ, "url": url}
+                if kev_hit:
+                    rec["kev_date_added"] = kev_hit.get("dateAdded")
+                    rec["kev_due_date"] = kev_hit.get("dueDate")
+                    rec["kev_ransomware"] = kev_hit.get("knownRansomwareCampaignUse")
+                items.append(rec)
                 citations.append(Citation(url=url, title=cid, fetched_at=now, snippet=summ))
-                md_lines.append(f"- {cid} ({(c.get('published') or '')[:10]}): {summ} — {url}")
+                kev_badge = " [CISA KEV]" if kev_hit else ""
+                md_lines.append(f"- {cid}{kev_badge} ({(c.get('published') or '')[:10]}): {summ} — {url}")
             stage = "nvd_cve"
         md = "\n".join(md_lines)
         return Envelope(
@@ -783,7 +1037,7 @@ def security_cve_osv_kev(query: str, ecosystem: str | None = None, limit: int = 
             latency_ms=int((time.monotonic() - t0) * 1000),
             stage=stage,
             citations=citations,
-            data={"query": q, "ecosystem": ecosystem, "count": len(items), "items": items},
+            data={"query": q, "ecosystem": ecosystem, "kev_only": kev_only, "kev_catalog_size": len(kev_map), "count": len(items), "items": items},
             markdown=md,
         ).finalize()
     except Exception as exc:

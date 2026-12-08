@@ -109,7 +109,10 @@ HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
 
 
 def sanitize_text(text: str) -> tuple[str, int]:
-    return strip_invisible_unicode(text)
+    if not text:
+        return "", 0
+    no_comments = HTML_COMMENT_RE.sub("", text)
+    return strip_invisible_unicode(no_comments)
 
 
 def sanitize_markdown(text: str) -> tuple[str, dict[str, int]]:

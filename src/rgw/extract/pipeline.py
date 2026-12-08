@@ -340,7 +340,18 @@ def extract_url(
             returned_md = full_md[:max_chars] + f"\n\n[... truncated at {max_chars} chars]"
 
     snippet = " ".join(markdown.split())[:240]
-    data_payload = {"url": final_url, "final_url": final_url, "title": title, "chars": len(full_md), "truncated": len(full_md) > max_chars}
+    body_chars = len(markdown.strip())
+    thin_warning = body_chars < 200
+    data_payload: dict[str, object] = {
+        "url": final_url,
+        "final_url": final_url,
+        "title": title,
+        "chars": len(full_md),
+        "body_chars": body_chars,
+        "extraction_method": stage,
+        "thin_or_empty_warning": thin_warning,
+        "truncated": len(full_md) > max_chars,
+    }
     data_payload.update(extra_meta)
     return Envelope(
         ok=True,

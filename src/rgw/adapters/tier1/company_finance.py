@@ -205,13 +205,37 @@ def kyb_gleif_lei(query: str, limit: int = 5) -> Envelope:
         return Envelope(ok=False, source="kyb.gleif_lei", latency_ms=int((time.monotonic() - t0) * 1000), error=str(exc)).finalize()
 
 
-def macro_fred(series_id: str, limit: int = 24) -> Envelope:
-    """Fetch FRED macroeconomic series directly via public CSV (zero API key)."""
+FRED_PRESETS: dict[str, str] = {
+    "10Y": "DGS10",
+    "2Y": "DGS2",
+    "VIX": "VIXCLS",
+    "SP500": "SP500",
+    "CPI": "CPIAUCSL",
+    "UNEMPLOYMENT": "UNRATE",
+    "FEDFUNDS": "FEDFUNDS",
+    "DIESEL": "GASDESW",
+    "HOUSING": "CSUSHPISA",
+    "MORTGAGE30": "MORTGAGE30US",
+}
+
+
+def macro_fred(
+    series_id: str,
+    limit: int = 24,
+    start_date: str | None = None,
+    end_date: str | None = None,
+) -> Envelope:
+    """Fetch FRED macroeconomic series directly via public CSV (zero API key, supports presets & date filters)."""
     t0 = time.monotonic()
-    sid = series_id.strip().upper()
-    url = f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={sid}"
+    raw_sid = series_id.strip().upper()
+    sid = FRED_PRESETS.get(raw_sid, raw_sid)
+    params: dict[str, str] = {"id": sid}
+    if start_date:
+        params["cosd"] = start_date.strip()
+    if end_date:
+        params["coed"] = end_date.strip()
     try:
-        r = httpx.get(url, timeout=15.0, follow_redirects=True)
+        r = httpx.get("https://fred.stlouisfed.org/graph/fredgraph.csv", params=params, timeout=15.0, follow_redirects=True)
         r.raise_for_status()
         reader = list(csv.reader(io.StringIO(r.text)))
         if len(reader) < 2:
@@ -299,8 +323,26 @@ def jobs_ats_board(ats: str, board_slug: str, query: str | None = None, limit: i
                     "url": j.get("jobUrl") or "",
                     "compensation": comp,
                 })
+        elif provider == "smartrecruiters":
+            board_url = f"https://api.smartrecruiters.com/v1/companies/{slug}/postings"
+            r = httpx.get(board_url, params={"limit": 100}, timeout=15.0)
+            r.raise_for_status()
+            for j in r.json().get("content") or []:
+                loc = j.get("location") or {}
+                loc_parts = [x for x in (loc.get("city"), loc.get("region"), loc.get("country")) if x]
+                dept = (j.get("department") or {}).get("label") or ""
+                jid = j.get("id") or ""
+                postings.append({
+                    "title": sanitize_text(j.get("name") or "")[0],
+                    "location": sanitize_text(", ".join(loc_parts))[0],
+                    "department": sanitize_text(dept)[0],
+                    "workplace": "remote" if loc.get("remote") else ("hybrid" if loc.get("hybrid") else ""),
+                    "published_at": j.get("releasedDate") or "",
+                    "url": f"https://jobs.smartrecruiters.com/{slug}/{jid}" if jid else board_url,
+                    "compensation": None,
+                })
         else:
-            raise ValueError(f"Unsupported ATS: {ats!r} (use greenhouse | lever | ashby)")
+            raise ValueError(f"Unsupported ATS: {ats!r} (use greenhouse | lever | ashby | smartrecruiters)")
 
         total_open = len(postings)
         if query:

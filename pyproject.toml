@@ -51,6 +51,10 @@ packages = ["src/rgw"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_default_fixture_loop_scope = "function"
+addopts = "-m 'not live'"
+markers = [
+    "live: opt-in $0 live endpoint contract smoke tests (run with: pytest -m live)",
+]
 
 [project.urls]
 Repository = "https://github.com/m0ntydad0n/research-gateway"

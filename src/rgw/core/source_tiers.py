@@ -37,12 +37,15 @@ PRIMARY_SPEC_SOURCES = {
     "security.cve_osv_kev",
     "intel.domain_rdap_dns_ct",
     "jobs.ats_board",
+    "ai.huggingface",
 }
 
 PRACTITIONER_FORUM_SOURCES = {
     "hn.search",
     "github.issues_prs",
     "social.reddit_public",
+    "social.reddit_search",
+    "social.reddit_thread",
     "social.bluesky",
     "x.tweet.search",
     "x.user.info",

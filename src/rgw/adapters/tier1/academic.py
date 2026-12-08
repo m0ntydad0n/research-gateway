@@ -9,6 +9,7 @@ Adapters (5):
 """
 from __future__ import annotations
 
+import re
 import time
 import urllib.parse
 import xml.etree.ElementTree as ET
@@ -61,13 +62,18 @@ def research_openalex(query: str, limit: int = 8) -> Envelope:
         return Envelope(ok=False, source="research.openalex", latency_ms=int((time.monotonic() - t0) * 1000), error=str(exc)).finalize()
 
 
+_ARXIV_FIELD_RE = re.compile(r"\b(?:ti|au|abs|co|jr|cat|rn|id|all):", re.I)
+
+
 def research_arxiv(query: str, limit: int = 8) -> Envelope:
     t0 = time.monotonic()
     now = utc_now_iso()
     try:
+        q_clean = query.strip()
+        sq = q_clean if _ARXIV_FIELD_RE.search(q_clean) else f"all:{q_clean}"
         r = httpx.get(
             "https://export.arxiv.org/api/query",
-            params={"search_query": f"all:{query}", "start": 0, "max_results": limit, "sortBy": "relevance"},
+            params={"search_query": sq, "start": 0, "max_results": limit, "sortBy": "relevance"},
             headers=UA,
             timeout=15.0,
         )
