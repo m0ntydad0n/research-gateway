@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import pytest
 
-from rgw.adapters.tier1.company_finance import jobs_ats_board, macro_fred, sec_company_filings
+from rgw.adapters.tier1.academic import research_pubmed
+from rgw.adapters.tier1.company_finance import jobs_ats_board, kyb_gleif_lei, macro_fred, sec_company_filings
 from rgw.adapters.tier1.feeds_ai import ai_huggingface, web_feed_read
 from rgw.adapters.tier1.gov_public import (
     gov_ecfr,
@@ -98,3 +99,30 @@ def test_live_macro_bls():
 def test_live_macro_treasury_fiscal():
     env = macro_treasury_fiscal("debt", limit=2)
     assert env.ok and env.data["count"] >= 1 and env.data["rows"][0].get("tot_pub_debt_out_amt"), env.error
+    e_tga = macro_treasury_fiscal("tga", start_date="2025-01-02", end_date="2025-01-02", limit=10)
+    assert e_tga.ok and "Close $nullM" not in (e_tga.markdown or "") and "677045" in (e_tga.markdown or ""), e_tga.error
+
+
+def test_live_ecfr_hyphenated_section_and_bls_qcew():
+    e_sec = gov_ecfr(title=17, section="240.10b-5", date="2025-01-02")
+    assert e_sec.ok and "240.10b-5" in (e_sec.markdown or ""), e_sec.error
+    e_qcew = macro_bls(dataset="qcew", area_fips="06073", industry_code="484", own_code="5", year=2025, quarter="1")
+    assert e_qcew.ok and e_qcew.stage == "bls_qcew" and e_qcew.data["count"] == 1, e_qcew.error
+    row = e_qcew.data["rows"][0]
+    assert row["suppressed"] is False and row["ownership_label"] == "Private"
+    assert row["qtrly_estabs"] > 0 and row["month3_emplvl"] > 0 and row["avg_wkly_wage"] > 0
+
+
+def test_live_gleif_detail_and_pubmed_fulltext():
+    e_lei = kyb_gleif_lei(lei="INR2EJN1ERAN0W5ZP974", include_relationships=True, limit=2)
+    assert e_lei.ok and e_lei.stage == "gleif_v1_detail", e_lei.error
+    assert e_lei.data["entity"]["headquarters_address"]["city"].upper() == "REDMOND"
+    assert e_lei.data["entity"]["legal_address"]["city"].upper() == "TUMWATER"
+    assert e_lei.data["relationships"]["direct_children"]["fetched"] >= 1
+
+    e_open = research_pubmed(pmid="17299597")
+    assert e_open.ok and e_open.data["full_text_status"] == "full_text_retrieved" and e_open.data["pmcid"] == "PMC1790863", e_open.error
+    assert e_open.data["license_restriction"] == "cc_by_verify_before_redistribution"
+
+    e_closed = research_pubmed(pmid="33567185")
+    assert e_closed.ok and e_closed.data["full_text_status"] == "unavailable_not_in_pmc" and e_closed.data["body_retrieved"] is False, e_closed.error

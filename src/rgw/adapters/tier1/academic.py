@@ -18,9 +18,13 @@ from typing import Any
 import httpx
 
 from rgw.core.models import Citation, Envelope, estimate_tokens, sha256_text, utc_now_iso
-from rgw.core.sanitizer import sanitize_text
+from rgw.core.sanitizer import sanitize_markdown, sanitize_text
 
 UA = {"User-Agent": "rgw-research/0.1 (https://example.org/rgw)"}
+_ACADEMIC_XML_MAX_BYTES = 8 * 1024 * 1024
+_PMID_RE = re.compile(r"^[0-9]{1,12}$")
+_PMCID_RE = re.compile(r"^PMC[0-9]{1,12}$")
+_URL_RE = re.compile(r"https?://[^\s<>\"')\]]+")
 
 
 def research_openalex(query: str, limit: int = 8) -> Envelope:
@@ -107,25 +111,346 @@ def research_arxiv(query: str, limit: int = 8) -> Envelope:
         return Envelope(ok=False, source="research.arxiv", latency_ms=int((time.monotonic() - t0) * 1000), error=str(exc)).finalize()
 
 
-def research_pubmed(query: str, limit: int = 8) -> Envelope:
+def _parse_xml_strict(resp: httpx.Response, label: str) -> ET.Element:
+    raw_bytes = resp.content
+    if len(raw_bytes) > _ACADEMIC_XML_MAX_BYTES:
+        raise ValueError(f"{label} XML exceeded {_ACADEMIC_XML_MAX_BYTES} byte safety cap")
+    ctype = (resp.headers.get("content-type") or "").lower()
+    head_txt = (resp.text or "").lstrip()[:250].lower()
+    if "html" in ctype or head_txt.startswith("<!doctype html") or head_txt.startswith("<html") or "[error]" in head_txt:
+        raise ValueError(f"{label} returned HTML or error text instead of XML (HTTP {resp.status_code})")
+    if b"\x00" in raw_bytes or raw_bytes.startswith((b"\xff\xfe", b"\xfe\xff")):
+        raise ValueError(f"{label} XML encoding rejected by XXE guard (ASCII-compatible XML required)")
+    head_upper = raw_bytes.upper()
+    if b"<!ENTITY" in head_upper or re.search(rb"<!DOCTYPE[^>]*\[", head_upper):
+        raise ValueError(f"{label} XML rejected by XXE guard")
+    root = ET.fromstring(raw_bytes)
+    if root.tag.rsplit("}", 1)[-1].lower() == "html":
+        raise ValueError(f"{label} returned HTML document instead of XML")
+    return root
+
+
+def _classify_article_license(license_url: str | None, license_text: str | None) -> str:
+    blob = f"{license_url or ''} {license_text or ''}".lower()
+    if not blob.strip():
+        return "unspecified_verify_terms"
+    if any(tok in blob for tok in ("by-nc", "noncommercial", "non-commercial", "by-nd", "no-derivatives", "noderivatives")):
+        return "noncommercial_or_no_derivatives"
+    if "creativecommons.org/licenses/by/" in blob or "cc by" in blob or "cc-by" in blob:
+        return "cc_by_verify_before_redistribution"
+    if "creativecommons.org/publicdomain/zero" in blob or "cc0" in blob:
+        return "cc0_verify_before_redistribution"
+    return "other_license_verify_terms"
+
+
+def _safe_http_url(url: str | None) -> str | None:
+    if not url:
+        return None
+    cleaned = sanitize_text(str(url).strip())[0].strip()
+    return cleaned if cleaned.startswith(("http://", "https://")) else None
+
+
+def _research_pubmed_article(
+    *,
+    pmid: str | int | None,
+    pmcid: str | None,
+    timeout: float,
+    t0: float,
+) -> Envelope:
+    if isinstance(pmid, bool):
+        raise ValueError(f"Invalid pmid (expected digits): {pmid!r}")
+    pid = (str(pmid).strip() if isinstance(pmid, (str, int)) else "") if pmid is not None else ""
+    pmc = (pmcid.strip().upper() if isinstance(pmcid, str) else "") if pmcid is not None else ""
+    if pmid is not None and (not isinstance(pmid, (str, int)) or not _PMID_RE.fullmatch(pid)):
+        raise ValueError(f"Invalid pmid (expected digits): {pmid!r}")
+    if pmcid is not None and (not isinstance(pmcid, str) or not _PMCID_RE.fullmatch(pmc)):
+        raise ValueError(f"Invalid pmcid (expected PMC followed by digits): {pmcid!r}")
+    if not pid and not pmc:
+        raise ValueError("Provide pmid or pmcid for exact article retrieval")
+
+    caller_supplied_both = bool(pid and pmc)
+    now = utc_now_iso()
+    title = ""
+    journal = ""
+    doi = ""
+    abstract = ""
+    pub_types: list[str] = []
+    article_type: str | None = None
+    citations: list[Citation] = []
+
+    if pid:
+        r_pm = httpx.get(
+            "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi",
+            params={"db": "pubmed", "id": pid, "retmode": "xml"},
+            headers=UA,
+            timeout=timeout,
+        )
+        r_pm.raise_for_status()
+        pm_root = _parse_xml_strict(r_pm, "PubMed efetch")
+        art = pm_root.find("./PubmedArticle")
+        if art is None:
+            raise ValueError(f"PubMed article not found for PMID {pid}")
+        # Read ONLY the article's own ArticleIdList, never ReferenceList cited IDs.
+        own_ids = {
+            el.attrib.get("IdType"): (el.text or "").strip()
+            for el in art.findall("./PubmedData/ArticleIdList/ArticleId")
+            if el.attrib.get("IdType") and (el.text or "").strip()
+        }
+        pmid_el = art.find("./MedlineCitation/PMID")
+        returned_pmid = own_ids.get("pubmed") or ((pmid_el.text or "").strip() if pmid_el is not None else "")
+        if returned_pmid != pid:
+            raise ValueError(f"PubMed article identity mismatch: requested {pid}, got {returned_pmid!r}")
+        t_el = art.find("./MedlineCitation/Article/ArticleTitle")
+        if t_el is not None:
+            title = sanitize_text(" ".join("".join(t_el.itertext()).split()))[0]
+        j_el = art.find("./MedlineCitation/Article/Journal/Title")
+        if j_el is not None:
+            journal = sanitize_text(" ".join("".join(j_el.itertext()).split()))[0]
+        abs_parts = [
+            " ".join("".join(a.itertext()).split())
+            for a in art.findall("./MedlineCitation/Article/Abstract/AbstractText")
+            if "".join(a.itertext()).strip()
+        ]
+        abstract = sanitize_text("\n\n".join(abs_parts))[0]
+        pub_types = [
+            sanitize_text((pt.text or "").strip())[0]
+            for pt in art.findall("./MedlineCitation/Article/PublicationTypeList/PublicationType")
+            if (pt.text or "").strip()
+        ]
+        doi = sanitize_text(own_ids.get("doi") or "")[0]
+        own_pmc = own_ids.get("pmc", "").upper()
+        if caller_supplied_both and own_pmc and own_pmc != pmc:
+            raise ValueError(f"PMID/PMCID identity mismatch: PMID {pid} maps to {own_pmc}, not {pmc}")
+        if not pmc and own_pmc:
+            if _PMCID_RE.fullmatch(own_pmc):
+                pmc = own_pmc
+        pm_url = f"https://pubmed.ncbi.nlm.nih.gov/{pid}/"
+        citations.append(Citation(url=pm_url, title=title or f"PMID {pid}", fetched_at=now))
+
+    if not pmc:
+        md_lines = [
+            f"# PubMed Article: {title or f'PMID {pid}'}",
+            f"- Identifiers: PMID {pid} | PMCID: none | DOI: {doi or 'n/a'}",
+            f"- Journal: {journal or 'n/a'} | Types: {', '.join(pub_types) or 'n/a'}",
+            "- Full-text status: unavailable_not_in_pmc (abstract metadata only; body not retrieved)",
+        ]
+        if abstract:
+            md_lines.extend(["", "## Abstract", abstract])
+        md, stats = sanitize_markdown("\n".join(md_lines))
+        return Envelope(
+            ok=True,
+            source="research.pubmed",
+            fetched_at=now,
+            content_hash=sha256_text(md),
+            tokens_est=estimate_tokens(md),
+            latency_ms=int((time.monotonic() - t0) * 1000),
+            stage="ncbi_pubmed_article",
+            sanitizer_stats=stats,
+            citations=citations,
+            data={
+                "pmid": pid or None,
+                "pmcid": None,
+                "doi": doi or None,
+                "title": title,
+                "journal": journal,
+                "pub_types": pub_types,
+                "article_type": None,
+                "full_text_status": "unavailable_not_in_pmc",
+                "body_retrieved": False,
+                "body_truncated": False,
+                "total_sections": 0,
+                "sections_in_markdown": 0,
+                "license_url": None,
+                "license_text": None,
+                "license_restriction": "unknown_not_in_pmc",
+                "abstract": abstract,
+                "sections": [],
+            },
+            markdown=md,
+        ).finalize()
+
+    # Fetch PMC JATS XML via NCBI efetch
+    r_pmc = httpx.get(
+        "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi",
+        params={"db": "pmc", "id": pmc, "retmode": "xml"},
+        headers=UA,
+        timeout=timeout,
+    )
+    r_pmc.raise_for_status()
+    pmc_root = _parse_xml_strict(r_pmc, "PMC efetch")
+    art_el = pmc_root.find(".//article")
+    if art_el is None:
+        raise ValueError(f"PMC XML did not contain an <article> element for {pmc}")
+    art_meta = art_el.find("./front/article-meta")
+    if art_meta is None:
+        raise ValueError(f"PMC XML missing <article-meta> for {pmc}")
+    meta_ids = [
+        (el.attrib.get("pub-id-type") or "", (el.text or "").strip())
+        for el in art_meta.findall("./article-id")
+    ]
+    pmc_digits = pmc[3:]
+    matched_pmc = any(
+        k in ("pmc", "pmcid") and v.upper() in (pmc, pmc_digits)
+        for k, v in meta_ids
+    )
+    if not matched_pmc:
+        raise ValueError(f"PMC XML identity mismatch for requested {pmc}")
+    pmc_pmid = next((v for k, v in meta_ids if k == "pmid" and _PMID_RE.fullmatch(v)), "")
+    if pid and (caller_supplied_both or pmc_pmid) and pmc_pmid != pid:
+        raise ValueError(f"PMID/PMCID identity mismatch: {pmc} reports PMID {pmc_pmid or 'none'}, not {pid}")
+    if not pid and pmc_pmid:
+        pid = pmc_pmid
+    if not doi:
+        for k, v in meta_ids:
+            if k == "doi" and v:
+                doi = sanitize_text(v)[0]
+                break
+    raw_art_type = art_el.attrib.get("article-type")
+    article_type = sanitize_text(raw_art_type)[0] if raw_art_type else None
+    if not title:
+        at_el = art_meta.find("./title-group/article-title")
+        if at_el is not None:
+            title = sanitize_text(" ".join("".join(at_el.itertext()).split()))[0]
+    if not abstract:
+        ab_el = art_meta.find("./abstract")
+        if ab_el is not None:
+            abstract = sanitize_text(" ".join("".join(ab_el.itertext()).split()))[0]
+
+    lic_el = art_meta.find("./permissions/license")
+    license_url: str | None = None
+    license_text: str | None = None
+    if lic_el is not None:
+        href = lic_el.attrib.get("{http://www.w3.org/1999/xlink}href") or lic_el.attrib.get("href")
+        license_text = sanitize_text(" ".join("".join(lic_el.itertext()).split()))[0][:600] or None
+        if href:
+            license_url = _safe_http_url(href)
+        if not license_url and license_text:
+            m_url = _URL_RE.search(license_text)
+            if m_url:
+                license_url = _safe_http_url(m_url.group(0).rstrip(".,;"))
+    license_restriction = _classify_article_license(license_url, license_text)
+
+    body_el = art_el.find("./body")
+    sections: list[dict[str, Any]] = []
+    body_truncated = False
+    if body_el is not None:
+        for sec in body_el:
+            if sec.tag not in ("sec", "p"):
+                continue
+            st_el = sec.find("./title")
+            st = sanitize_text(" ".join("".join(st_el.itertext()).split()))[0] if st_el is not None else "Body"
+            paragraph_nodes = [sec] if sec.tag == "p" else sec.findall(".//p")
+            paras = [
+                " ".join("".join(p.itertext()).split())
+                for p in paragraph_nodes
+                if "".join(p.itertext()).strip()
+            ]
+            body_txt = sanitize_text("\n\n".join(paras))[0]
+            if body_txt:
+                sec_trunc = len(body_txt) > 2500
+                if sec_trunc:
+                    body_truncated = True
+                sections.append({"title": st, "text": body_txt[:2500], "truncated": sec_trunc, "full_chars": len(body_txt)})
+        if not sections:
+            fallback_txt = sanitize_text(" ".join("".join(body_el.itertext()).split()))[0]
+            if fallback_txt:
+                fb_trunc = len(fallback_txt) > 4000
+                if fb_trunc:
+                    body_truncated = True
+                sections.append({"title": "Body", "text": fallback_txt[:4000], "truncated": fb_trunc, "full_chars": len(fallback_txt)})
+
+    body_retrieved = bool(sections)
+    full_text_status = "full_text_retrieved" if body_retrieved else "restricted_publisher_xml"
+    shown_sections = sections[:6]
+    if len(sections) > len(shown_sections) or any(len(s["text"]) > 1800 for s in shown_sections) or len(abstract) > 1500:
+        body_truncated = True
+    pmc_url = f"https://pmc.ncbi.nlm.nih.gov/articles/{pmc}/"
+    citations.append(Citation(url=pmc_url, title=title or pmc, fetched_at=now))
+
+    md_lines = [
+        f"# PMC Article: {title or pmc}",
+        f"- Identifiers: PMCID {pmc} | PMID: {pid or 'n/a'} | DOI: {doi or 'n/a'}",
+        f"- Article type: {article_type or 'n/a'} | PubMed types: {', '.join(pub_types) or 'n/a'}",
+        f"- Full-text status: {full_text_status} (body_retrieved={body_retrieved}, body_truncated={body_truncated})",
+        f"- License: {license_restriction} | URL: {license_url or 'n/a'}",
+    ]
+    if license_text:
+        md_lines.append(f"- License notice: {license_text[:300]}")
+    if body_truncated:
+        md_lines.append(
+            f"- Coverage: truncated excerpt (showing {len(shown_sections)} of {len(sections)} body sections; long sections capped for compactness)."
+        )
+    if not body_retrieved:
+        md_lines.append("- Note: publisher XML did not include article body; do not treat abstract/metadata as full text.")
+    if abstract:
+        md_lines.extend(["", "## Abstract", abstract[:1500]])
+    for sec in shown_sections:
+        md_lines.extend(["", f"## {sec['title']}", sec["text"][:1800]])
+    md, stats = sanitize_markdown("\n".join(md_lines))
+    return Envelope(
+        ok=True,
+        source="research.pubmed",
+        fetched_at=now,
+        content_hash=sha256_text(md),
+        tokens_est=estimate_tokens(md),
+        latency_ms=int((time.monotonic() - t0) * 1000),
+        stage="ncbi_pmc_fulltext",
+        sanitizer_stats=stats,
+        citations=citations,
+        data={
+            "pmid": pid or None,
+            "pmcid": pmc,
+            "doi": doi or None,
+            "title": title,
+            "journal": journal,
+            "pub_types": pub_types,
+            "article_type": article_type,
+            "full_text_status": full_text_status,
+            "body_retrieved": body_retrieved,
+            "body_truncated": body_truncated,
+            "total_sections": len(sections),
+            "sections_in_markdown": len(shown_sections),
+            "license_url": license_url,
+            "license_text": license_text,
+            "license_restriction": license_restriction,
+            "abstract": abstract,
+            "sections": sections,
+        },
+        markdown=md,
+    ).finalize()
+
+
+def research_pubmed(
+    query: str = "",
+    limit: int = 8,
+    pmid: str | int | None = None,
+    pmcid: str | None = None,
+    timeout: float = 15.0,
+) -> Envelope:
+    """Search PubMed (esearch+esummary) or fetch an exact article by pmid/pmcid with PMC JATS full text & license evidence ($0)."""
     t0 = time.monotonic()
     now = utc_now_iso()
     try:
+        if pmid is not None or pmcid is not None:
+            return _research_pubmed_article(pmid=pmid, pmcid=pmcid, timeout=timeout, t0=t0)
+        if not isinstance(query, str) or not query.strip():
+            raise ValueError("Provide query for PubMed search, or exact pmid/pmcid for article retrieval")
+        q = query.strip()
         r1 = httpx.get(
             "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi",
-            params={"db": "pubmed", "term": query, "retmax": limit, "retmode": "json"},
+            params={"db": "pubmed", "term": q, "retmax": limit, "retmode": "json"},
             headers=UA,
-            timeout=15.0,
+            timeout=timeout,
         )
         r1.raise_for_status()
         ids = (r1.json().get("esearchresult") or {}).get("idlist") or []
-        items, citations, md_lines = [], [], [f"# PubMed Search: {query}", ""]
+        items, citations, md_lines = [], [], [f"# PubMed Search: {q}", ""]
         if ids:
             r2 = httpx.get(
                 "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi",
                 params={"db": "pubmed", "id": ",".join(ids), "retmode": "json"},
                 headers=UA,
-                timeout=15.0,
+                timeout=timeout,
             )
             r2.raise_for_status()
             res = r2.json().get("result") or {}
@@ -148,7 +473,7 @@ def research_pubmed(query: str, limit: int = 8) -> Envelope:
             latency_ms=int((time.monotonic() - t0) * 1000),
             stage="ncbi_eutils",
             citations=citations,
-            data={"query": query, "count": len(items), "items": items},
+            data={"query": q, "count": len(items), "items": items},
             markdown=md,
         ).finalize()
     except Exception as exc:
@@ -172,12 +497,36 @@ def research_crossref(query: str, limit: int = 8) -> Envelope:
             tlist = x.get("title") or []
             title = sanitize_text(tlist[0] if tlist else "")[0]
             doi = x.get("DOI") or ""
+            doc_type = sanitize_text(str(x.get("type") or ""))[0]
             url = f"https://doi.org/{doi}" if doi else (x.get("URL") or "")
             cited = x.get("is-referenced-by-count") or 0
             issued = ((x.get("issued") or {}).get("date-parts") or [[None]])[0][0]
-            items.append({"title": title, "year": issued, "cited_by_count": cited, "doi": doi, "url": url})
+            license_urls = list(dict.fromkeys(
+                u for lic in (x.get("license") or [])
+                if isinstance(lic, dict) and (u := _safe_http_url(lic.get("URL")))
+            ))
+            content_links = [
+                {
+                    "url": u,
+                    "content_type": sanitize_text(str(lnk.get("content-type") or ""))[0],
+                    "intended_application": sanitize_text(str(lnk.get("intended-application") or ""))[0],
+                }
+                for lnk in (x.get("link") or [])
+                if isinstance(lnk, dict) and (u := _safe_http_url(lnk.get("URL")))
+            ]
+            items.append({
+                "title": title,
+                "type": doc_type,
+                "year": issued,
+                "cited_by_count": cited,
+                "doi": doi,
+                "url": url,
+                "license_urls": license_urls,
+                "content_links": content_links,
+            })
             citations.append(Citation(url=url, title=f"{title} ({issued})", fetched_at=now))
-            md_lines.append(f"- ({issued}, {cited} cit.) {title} — {url}")
+            type_tag = f"[{doc_type}] " if doc_type else ""
+            md_lines.append(f"- {type_tag}({issued}, {cited} cit.) {title} — {url}")
         md = "\n".join(md_lines)
         return Envelope(
             ok=True,

@@ -68,7 +68,12 @@ def recipe_company_dossier(
         tasks.append(("web_search", lambda: gw.search(f"{company} overview product pricing news", provider="auto", limit=5, allow_paid=True, no_cache=no_cache, run_id=run_id)))
 
     res = _run_parallel(tasks)
-    sections = [f"# Company Dossier: {company}", ""]
+    join_note = (
+        "Note: GLEIF (name search) and SEC (caller-supplied ticker) are queried independently and are not automatically joined by a verified shared identifier."
+        if ticker
+        else "Note: sources are queried by company name independently and are not automatically joined by a verified shared identifier."
+    )
+    sections = [f"# Company Dossier: {company}", join_note, ""]
     total_cost = 0.0
     step_meta = {}
     for name, _ in tasks:
@@ -94,7 +99,7 @@ def recipe_company_dossier(
         latency_ms=int((time.monotonic() - t0) * 1000),
         stage="recipe_parallel",
         citations=_dedupe_citations(list(res.values())),
-        data={"company": company, "steps": step_meta},
+        data={"company": company, "identity_join_verified": False, "steps": step_meta},
         markdown=md,
     ).finalize()
 

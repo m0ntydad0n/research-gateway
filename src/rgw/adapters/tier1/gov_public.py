@@ -10,7 +10,9 @@ Adapters (6):
 """
 from __future__ import annotations
 
+import csv
 import datetime as _dt
+import io
 import re
 import time
 import urllib.parse
@@ -348,7 +350,8 @@ def gov_ecfr(
                     return _finish(Envelope(ok=False, source="gov.ecfr", error=f"Could not resolve latest_issue_date for CFR Title {t_int}"))
                 issue_date = str(match["latest_issue_date"])
             _dt.date.fromisoformat(issue_date)
-            if not re.fullmatch(r"[0-9]+(?:\.[0-9]+[a-zA-Z]?)?", sec or prt):
+            target_id = sec or prt
+            if len(target_id) > 32 or not re.fullmatch(r"[0-9]+[A-Za-z]?(?:-[0-9A-Za-z]+)?(?:\.[0-9A-Za-z]+(?:-[0-9A-Za-z]+)*)?", target_id):
                 raise ValueError("Invalid CFR section or part number")
             params_xml = {"section": sec} if sec else {"part": prt}
             xml_url = f"https://www.ecfr.gov/api/versioner/v1/full/{issue_date}/title-{t_int}.xml"
@@ -692,6 +695,206 @@ def org_nonprofit_990(
         return _finish(Envelope(ok=False, source="org.nonprofit_990", latency_ms=int((time.monotonic() - t0) * 1000), error=str(exc)))
 
 
+_QCEW_MAX_BYTES = 16 * 1024 * 1024
+_QCEW_OWN_LABELS: dict[str, str] = {
+    "0": "Total Covered",
+    "1": "Federal Government",
+    "2": "State Government",
+    "3": "Local Government",
+    "5": "Private",
+    "8": "Total Government",
+    "9": "Total U.I. Covered (Excl. Federal)",
+}
+
+
+def _parse_qcew_num(row: dict[str, str], field: str, cast: type, suppressed: bool) -> Any:
+    if suppressed:
+        return None
+    val = (row.get(field) or "").strip()
+    if not val:
+        return None
+    try:
+        return cast(val)
+    except (ValueError, TypeError) as exc:
+        raise ValueError(f"QCEW invalid numeric value for {field}: {val!r}") from exc
+
+
+def _macro_bls_qcew(
+    *,
+    area_fips: str | None,
+    industry_code: str | None,
+    own_code: str | None,
+    size_code: str | None,
+    year: int | None,
+    quarter: str | int | None,
+    limit: int,
+    timeout: float,
+    t0: float,
+) -> Envelope:
+    cur_year = _dt.datetime.now(_dt.timezone.utc).year
+    area = (area_fips.strip().upper() if isinstance(area_fips, str) else "") if area_fips is not None else ""
+    ind = (industry_code.strip() if isinstance(industry_code, str) else "") if industry_code is not None else ""
+    own = (str(own_code).strip() if own_code is not None else "")
+    size = (str(size_code).strip() if size_code is not None else "")
+
+    if area_fips is not None and not isinstance(area_fips, str):
+        raise ValueError("area_fips must be a string (e.g. '06073')")
+    if industry_code is not None and not isinstance(industry_code, str):
+        raise ValueError("industry_code must be a string (e.g. '484')")
+    if not area and not ind:
+        raise ValueError("QCEW requires area_fips (e.g. '06073') or industry_code (e.g. '484')")
+    if area and not re.fullmatch(r"[A-Z0-9]{2,10}", area):
+        raise ValueError(f"Invalid area_fips: {area_fips!r}")
+    if ind and not re.fullmatch(r"[0-9]{2,6}(?:-[0-9]{2,6})?", ind):
+        raise ValueError(f"Invalid industry_code: {industry_code!r}")
+    if own and not re.fullmatch(r"[0-9]", own):
+        raise ValueError(f"Invalid own_code: {own_code!r} (expected single digit 0-9)")
+    if size and not re.fullmatch(r"[0-9]", size):
+        raise ValueError(f"Invalid size_code: {size_code!r} (expected single digit 0-9)")
+    if size not in ("", "0"):
+        raise ValueError("Nonzero size_code requires a separate QCEW size slice; this mode supports area/industry slices only")
+    if year is None or isinstance(year, bool):
+        raise ValueError("QCEW requires explicit integer year (e.g. 2025)")
+    yr = int(year)
+    if not 2014 <= yr <= cur_year:
+        raise ValueError(f"QCEW year must be within 2014..{cur_year}, got {yr}")
+    qtr = str(quarter if quarter is not None else "1").strip().lower()
+    if qtr not in ("1", "2", "3", "4"):
+        raise ValueError(f"QCEW quarter must be 1, 2, 3, or 4 (annual slices unsupported), got {quarter!r}")
+
+    if area:
+        slice_kind = "area"
+        url = f"https://data.bls.gov/cew/data/api/{yr}/{qtr}/area/{urllib.parse.quote(area, safe='')}.csv"
+    else:
+        slice_kind = "industry"
+        url = f"https://data.bls.gov/cew/data/api/{yr}/{qtr}/industry/{urllib.parse.quote(ind.replace('-', '_'), safe='')}.csv"
+
+    r = httpx.get(url, headers={"User-Agent": "ResearchGateway/0.1", "Accept": "text/csv,*/*"}, timeout=timeout)
+    r.raise_for_status()
+    if len(r.content) > _QCEW_MAX_BYTES:
+        raise ValueError(f"QCEW CSV exceeded {_QCEW_MAX_BYTES} byte safety cap")
+    ctype = (r.headers.get("content-type") or "").lower()
+    head = (r.text or "").lstrip()[:200].lower()
+    if "html" in ctype or head.startswith("<!doctype html") or head.startswith("<html"):
+        raise ValueError(f"BLS QCEW returned HTML instead of CSV (HTTP {r.status_code})")
+
+    reader = csv.DictReader(io.StringIO(r.text))
+    required_cols = {"area_fips", "own_code", "industry_code", "year", "qtr", "disclosure_code", "qtrly_estabs", "avg_wkly_wage"}
+    if not reader.fieldnames or not required_cols.issubset(set(reader.fieldnames)):
+        raise ValueError("BLS QCEW response is missing required CSV columns")
+
+    matched: list[dict[str, Any]] = []
+    total_scanned = 0
+    for raw_row in reader:
+        total_scanned += 1
+        if area and (raw_row.get("area_fips") or "").strip().upper() != area:
+            continue
+        if ind and (raw_row.get("industry_code") or "").strip() != ind:
+            continue
+        if own and (raw_row.get("own_code") or "").strip() != own:
+            continue
+        if size and (raw_row.get("size_code") or "").strip() != size:
+            continue
+        disc = (raw_row.get("disclosure_code") or "").strip()
+        suppressed = bool(disc)
+        estabs_suppressed = disc == "-"
+        lq_disc = (raw_row.get("lq_disclosure_code") or "").strip()
+        oty_disc = (raw_row.get("oty_disclosure_code") or "").strip()
+        oc = (raw_row.get("own_code") or "").strip()
+        matched.append({
+            "area_fips": (raw_row.get("area_fips") or "").strip(),
+            "own_code": oc,
+            "ownership_label": _QCEW_OWN_LABELS.get(oc, f"own_code={oc}"),
+            "industry_code": (raw_row.get("industry_code") or "").strip(),
+            "agglvl_code": (raw_row.get("agglvl_code") or "").strip(),
+            "size_code": (raw_row.get("size_code") or "").strip(),
+            "year": (raw_row.get("year") or "").strip(),
+            "quarter": (raw_row.get("qtr") or "").strip(),
+            "disclosure_code": disc,
+            "suppressed": suppressed,
+            "qtrly_estabs": _parse_qcew_num(raw_row, "qtrly_estabs", int, estabs_suppressed),
+            "month1_emplvl": _parse_qcew_num(raw_row, "month1_emplvl", int, suppressed),
+            "month2_emplvl": _parse_qcew_num(raw_row, "month2_emplvl", int, suppressed),
+            "month3_emplvl": _parse_qcew_num(raw_row, "month3_emplvl", int, suppressed),
+            "total_qtrly_wages": _parse_qcew_num(raw_row, "total_qtrly_wages", int, suppressed),
+            "avg_wkly_wage": _parse_qcew_num(raw_row, "avg_wkly_wage", int, suppressed),
+            "lq_disclosure_code": lq_disc,
+            "lq_avg_wkly_wage": _parse_qcew_num(raw_row, "lq_avg_wkly_wage", float, suppressed or bool(lq_disc)),
+            "oty_disclosure_code": oty_disc,
+            "oty_month3_emplvl_pct_chg": _parse_qcew_num(raw_row, "oty_month3_emplvl_pct_chg", float, suppressed or bool(oty_disc)),
+            "oty_avg_wkly_wage_pct_chg": _parse_qcew_num(raw_row, "oty_avg_wkly_wage_pct_chg", float, suppressed or bool(oty_disc)),
+        })
+
+    lim = max(1, min(int(limit), 100))
+    shown = matched[:lim]
+    if not matched:
+        coverage = "covered_empty"
+    elif len(matched) > lim:
+        coverage = "truncated"
+    else:
+        coverage = "complete"
+
+    basis = "QCEW industry aggregate (NAICS, not occupational pay offers)"
+    now = utc_now_iso()
+    qtr_label = f"Q{qtr}"
+    md_lines = [
+        f"# BLS QCEW ({yr} {qtr_label}, {slice_kind} slice)",
+        f"Basis: {basis}",
+        f"Units: avg_wkly_wage in USD/week; total_qtrly_wages in USD/quarter; employment in jobs; establishments in count.",
+        f"Source CSV: {url} (scanned {total_scanned} rows; matched {len(matched)}; coverage={coverage})",
+        "",
+    ]
+    if not shown:
+        md_lines.append("No rows matched the requested QCEW tuple (covered_empty; no aggregate total substituted).")
+    for row in shown:
+        if row["suppressed"]:
+            md_lines.append(
+                f"- area={row['area_fips']} | industry={row['industry_code']} | {row['ownership_label']} (own={row['own_code']}) | "
+                f"SUPPRESSED employment/wages (disclosure_code={row['disclosure_code']!r}; unavailable, not observed zero) | published estabs={row['qtrly_estabs']}"
+            )
+        else:
+            oty_str = f" | YoY M3 emp: {row['oty_month3_emplvl_pct_chg']}%" if row["oty_month3_emplvl_pct_chg"] is not None else ""
+            md_lines.append(
+                f"- area={row['area_fips']} | industry={row['industry_code']} | {row['ownership_label']} (own={row['own_code']}) | "
+                f"estabs={row['qtrly_estabs']} | M3 emp={row['month3_emplvl']} | avg_wkly_wage=${row['avg_wkly_wage']}/wk{oty_str}"
+            )
+    md = "\n".join(md_lines)
+    return _finish(Envelope(
+        ok=True,
+        source="macro.bls",
+        fetched_at=now,
+        content_hash=sha256_text(md),
+        tokens_est=estimate_tokens(md),
+        latency_ms=int((time.monotonic() - t0) * 1000),
+        stage="bls_qcew",
+        citations=[Citation(url=url, title=f"BLS QCEW {yr} {qtr_label} ({area or ind})", fetched_at=now)],
+        data={
+            "dataset": "qcew",
+            "basis": basis,
+            "slice_kind": slice_kind,
+            "year": yr,
+            "quarter": qtr,
+            "area_fips": area or None,
+            "industry_code": ind or None,
+            "own_code": own or None,
+            "size_code": size or None,
+            "coverage": coverage,
+            "total_matched": len(matched),
+            "count": len(shown),
+            "units": {
+                "avg_wkly_wage": "USD/week",
+                "total_qtrly_wages": "USD/quarter",
+                "month1_emplvl": "employees",
+                "month2_emplvl": "employees",
+                "month3_emplvl": "employees",
+                "qtrly_estabs": "establishments",
+            },
+            "rows": shown,
+        },
+        markdown=md,
+    ))
+
+
 def macro_bls(
     series_id: str = "CPI",
     start_year: int | None = None,
@@ -700,10 +903,32 @@ def macro_bls(
     oews_metric: str = "annual_mean",
     limit: int = 24,
     timeout: float = 15.0,
+    dataset: str = "timeseries",
+    area_fips: str | None = None,
+    industry_code: str | None = None,
+    own_code: str | None = None,
+    size_code: str | None = None,
+    year: int | None = None,
+    quarter: str | int | None = None,
 ) -> Envelope:
-    """Fetch U.S. Bureau of Labor Statistics timeseries via v1 keyless or v2 with optional BLS_API_KEY ($0)."""
+    """Fetch U.S. Bureau of Labor Statistics timeseries (v1/v2) or QCEW area/industry CSV slices ($0)."""
     t0 = time.monotonic()
     try:
+        ds_mode = (dataset or "timeseries").strip().lower()
+        if ds_mode == "qcew":
+            return _macro_bls_qcew(
+                area_fips=area_fips,
+                industry_code=industry_code,
+                own_code=own_code,
+                size_code=size_code,
+                year=year,
+                quarter=quarter,
+                limit=limit,
+                timeout=timeout,
+                t0=t0,
+            )
+        if ds_mode != "timeseries":
+            raise ValueError(f"Unsupported dataset={dataset!r}; choose 'timeseries' or 'qcew'")
         api_key = load_env_key("BLS_API_KEY")
         series_ids: list[str] = []
         labels: dict[str, str] = {}
@@ -743,12 +968,15 @@ def macro_bls(
 
         cur_year = _dt.datetime.now(_dt.timezone.utc).year
         ey = int(end_year) if end_year is not None else cur_year
-        sy = int(start_year) if start_year is not None else (ey - 2)
+        req_sy = int(start_year) if start_year is not None else (ey - 2)
+        sy = req_sy
         if not 1900 <= sy <= ey <= cur_year:
             raise ValueError("BLS years must be ordered and within 1900..current year")
         max_span = 19 if api_key else 9
+        span_clamped = False
         if ey - sy > max_span:
             sy = ey - max_span
+            span_clamped = True
 
         endpoint = "https://api.bls.gov/publicAPI/v2/timeseries/data/" if api_key else "https://api.bls.gov/publicAPI/v1/timeseries/data/"
         payload: dict[str, Any] = {"seriesid": series_ids, "startyear": str(sy), "endyear": str(ey)}
@@ -769,7 +997,22 @@ def macro_bls(
         now = utc_now_iso()
         out_series: list[dict[str, Any]] = []
         citations: list[Citation] = []
+        raw_msgs = raw.get("message")
+        if isinstance(raw_msgs, str):
+            msg_list = [raw_msgs]
+        elif isinstance(raw_msgs, list):
+            msg_list = raw_msgs
+        else:
+            msg_list = []
+        upstream_messages = [str(m).strip() for m in msg_list if str(m).strip()]
         md_lines = [f"# BLS Public Data ({sy}–{ey}, {'v2 keyed' if api_key else 'v1 keyless'})", ""]
+        if span_clamped:
+            md_lines.append(f"Note: requested range {req_sy}–{ey} clamped to {sy}–{ey} (API span limit).")
+        if upstream_messages:
+            md_lines.append("Upstream notices / missing data:")
+            for msg in upstream_messages:
+                md_lines.append(f"- {msg}")
+            md_lines.append("")
         results = raw.get("Results")
         if not isinstance(results, dict):
             raise ValueError("BLS Results missing")
@@ -782,6 +1025,9 @@ def macro_bls(
                 raise ValueError(f"BLS returned no observations for {s['seriesID']}. {messages}".strip())
             sid = str(s.get("seriesID") or "")
             lbl = labels.get(sid, sid)
+            all_pts = s.get("data") or []
+            covered_years = sorted({str(p.get("year")) for p in all_pts if p.get("year")})
+            missing_years = [str(y) for y in range(sy, ey + 1) if str(y) not in covered_years]
             pts = [
                 {
                     "year": p.get("year"),
@@ -789,15 +1035,26 @@ def macro_bls(
                     "period_name": p.get("periodName"),
                     "value": p.get("value"),
                 }
-                for p in (s.get("data") or [])[: max(1, min(limit, 120))]
+                for p in all_pts[: max(1, min(limit, 120))]
             ]
             latest = pts[0] if pts else None
             s_url = f"https://data.bls.gov/timeseries/{urllib.parse.quote(sid, safe='')}"
-            out_series.append({"series_id": sid, "label": lbl, "latest": latest, "count": len(pts), "observations": pts, "url": s_url})
+            out_series.append({
+                "series_id": sid,
+                "label": lbl,
+                "latest": latest,
+                "count": len(pts),
+                "covered_years": covered_years,
+                "missing_years": missing_years,
+                "observations": pts,
+                "url": s_url,
+            })
             citations.append(Citation(url=s_url, title=f"BLS {sid} — {lbl}", fetched_at=now))
             md_lines.append(f"## {lbl} ({sid})")
             if latest:
                 md_lines.append(f"Latest: {latest['year']} {latest['period_name']} ({latest['period']}) = {latest['value']}")
+            if missing_years:
+                md_lines.append(f"Missing years in requested range {sy}–{ey}: {', '.join(missing_years)} (partial coverage).")
             for pt in pts[:10]:
                 md_lines.append(f"- {pt['year']}-{pt['period']} ({pt['period_name']}): {pt['value']}")
             md_lines.append("")
@@ -811,11 +1068,25 @@ def macro_bls(
             latency_ms=int((time.monotonic() - t0) * 1000),
             stage="bls_v2" if api_key else "bls_v1",
             citations=citations,
-            data={"start_year": sy, "end_year": ey, "series_count": len(out_series), "series": out_series, "messages": raw.get("message") or []},
+            data={
+                "dataset": "timeseries",
+                "requested_start_year": req_sy,
+                "requested_end_year": ey,
+                "start_year": sy,
+                "end_year": ey,
+                "span_clamped": span_clamped,
+                "series_count": len(out_series),
+                "series": out_series,
+                "messages": upstream_messages,
+            },
             markdown=md,
         ))
     except Exception as exc:
         return _finish(Envelope(ok=False, source="macro.bls", latency_ms=int((time.monotonic() - t0) * 1000), error=str(exc)))
+
+
+def _is_null_val(v: Any) -> bool:
+    return v is None or str(v).strip().lower() in ("", "null", "none")
 
 
 def macro_treasury_fiscal(
@@ -862,9 +1133,30 @@ def macro_treasury_fiscal(
         r.raise_for_status()
         raw = _parse_json_safe(r, "Treasury Fiscal Data")
         rows = _records(raw, "data", ("record_date",))
-        meta = raw.get("meta") or {}
+        meta_raw = raw.get("meta")
+        meta: dict[str, Any] = meta_raw if isinstance(meta_raw, dict) else {}
+        df_raw = meta.get("dataFormats")
+        data_formats: dict[str, Any] = df_raw if isinstance(df_raw, dict) else {}
+        total_count = meta.get("total-count")
+        total_pages = meta.get("total-pages")
+        is_partial = (
+            (isinstance(total_count, int) and len(rows) < total_count)
+            or (isinstance(total_pages, int) and total_pages > 1)
+        )
+        units_fmt: str | None = None
+        if ds_low in ("tga", "cash"):
+            units_fmt = data_formats.get("open_today_bal") or data_formats.get("close_today_bal") or None
         now = utc_now_iso()
-        md_lines = [f"# U.S. Treasury Fiscal Data: {label}", f"Endpoint: {url}", ""]
+        md_lines = [f"# U.S. Treasury Fiscal Data: {label}", f"Endpoint: {url}"]
+        if ds_low in ("tga", "cash"):
+            unit_desc = "millions of dollars ($1,000,000)" if units_fmt == "$1,000,000" else (units_fmt or "unspecified by upstream; raw values, do not infer scale")
+            md_lines.append(f"Units: {unit_desc}")
+        if is_partial:
+            extra = "; limit counts rows, not days" if ds_low in ("tga", "cash") else ""
+            md_lines.append(
+                f"Coverage: partial ({len(rows)} of {total_count} rows, page 1 of {total_pages}{extra})."
+            )
+        md_lines.append("")
         for row in rows:
             if ds_low == "debt":
                 md_lines.append(
@@ -876,17 +1168,31 @@ def macro_treasury_fiscal(
                     f"- {row.get('record_date')}: {row.get('security_desc')} ({row.get('security_type_desc')}) = {row.get('avg_interest_rate_amt')}%"
                 )
             elif ds_low in ("tga", "cash"):
-                md_lines.append(
-                    f"- {row.get('record_date')}: {sanitize_text(str(row.get('account_type') or ''))[0]} | "
-                    f"Close ${row.get('close_today_bal')}M | Open ${row.get('open_today_bal')}M"
-                )
+                acct = sanitize_text(str(row.get("account_type") or ""))[0]
+                close_v = row.get("close_today_bal")
+                open_v = row.get("open_today_bal")
+                suffix = "M" if units_fmt == "$1,000,000" else ""
+                if not _is_null_val(close_v) and not _is_null_val(open_v):
+                    md_lines.append(
+                        f"- {row.get('record_date')}: {acct} | Close: ${close_v}{suffix} | Open: ${open_v}{suffix}"
+                    )
+                elif _is_null_val(close_v) and not _is_null_val(open_v):
+                    md_lines.append(
+                        f"- {row.get('record_date')}: {acct} | Today: ${open_v}{suffix} (reported in open_today_bal; close_today_bal unavailable)"
+                    )
+                elif not _is_null_val(close_v):
+                    md_lines.append(
+                        f"- {row.get('record_date')}: {acct} | Close: ${close_v}{suffix} (open_today_bal unavailable)"
+                    )
+                else:
+                    md_lines.append(f"- {row.get('record_date')}: {acct} | Today: unavailable")
             elif ds_low == "auctions":
                 md_lines.append(
                     f"- {row.get('issue_date')} | {row.get('security_type')} {row.get('security_term')} | "
                     f"CUSIP {row.get('cusip')} | Price {row.get('price_per100')}"
                 )
             else:
-                summary_pairs = [f"{k}={v}" for k, v in list(row.items())[:6] if v not in (None, "", "null")]
+                summary_pairs = [f"{k}={v}" for k, v in list(row.items())[:6] if not _is_null_val(v)]
                 md_lines.append("- " + sanitize_text(" | ".join(summary_pairs))[0])
         md = "\n".join(md_lines)
         cite_url = str(r.url)
@@ -903,7 +1209,10 @@ def macro_treasury_fiscal(
                 "dataset": ds_low,
                 "endpoint": rel_path,
                 "count": len(rows),
-                "total_count": meta.get("total-count"),
+                "total_count": total_count,
+                "total_pages": total_pages,
+                "is_partial": is_partial,
+                "units": units_fmt,
                 "rows": rows,
             },
             markdown=md,

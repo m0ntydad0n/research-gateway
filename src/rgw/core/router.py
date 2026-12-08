@@ -238,10 +238,15 @@ SOURCES: dict[str, SourceSpec] = {
         pack="company",
         tier="tier1_free",
         provider="gleif",
-        summary="GLEIF Legal Entity Identifier (LEI) global corporate registry ($0)",
+        summary="GLEIF Legal Entity Identifier (LEI) search, exact-LEI detail & Level 2 accounting-consolidation relationships ($0)",
         estimated_cost_usd=0.0,
         default_ttl_s=86400,
-        params_schema={"query": "str", "limit": "int=5"},
+        params_schema={
+            "query": "str=''",
+            "lei": "str|None (exact 20-char LEI)",
+            "include_relationships": "bool=False",
+            "limit": "int=5",
+        },
     ),
     "macro.fred": SourceSpec(
         id="macro.fred",
@@ -258,10 +263,10 @@ SOURCES: dict[str, SourceSpec] = {
         pack="company",
         tier="tier1_free",
         provider="ats_public",
-        summary="Public Greenhouse, Lever (US/EU), Ashby, and SmartRecruiters job board postings JSON ($0)",
+        summary="Public Greenhouse, Lever (US/EU), Ashby, and SmartRecruiters job board postings JSON with pagination metadata ($0)",
         estimated_cost_usd=0.0,
         default_ttl_s=3600,
-        params_schema={"ats": "greenhouse|lever|ashby|smartrecruiters", "board_slug": "str", "query": "str|None", "limit": "int=25"},
+        params_schema={"ats": "greenhouse|lever|ashby|smartrecruiters", "board_slug": "str", "query": "str|None", "limit": "int=25", "offset": "int=0"},
     ),
     # --- Pack: tech (8, Tier 1 $0) ---
     "intel.domain_rdap_dns_ct": SourceSpec(
@@ -370,17 +375,17 @@ SOURCES: dict[str, SourceSpec] = {
         pack="academic",
         tier="tier1_free",
         provider="pubmed",
-        summary="NCBI PubMed biomedical literature search via E-utilities ($0)",
+        summary="NCBI PubMed search & exact PMID/PMCID article retrieval with PMC JATS full text & license evidence ($0)",
         estimated_cost_usd=0.0,
         default_ttl_s=86400,
-        params_schema={"query": "str", "limit": "int=8"},
+        params_schema={"query": "str=''", "pmid": "str|None", "pmcid": "str|None", "limit": "int=8"},
     ),
     "research.crossref": SourceSpec(
         id="research.crossref",
         pack="academic",
         tier="tier1_free",
         provider="crossref",
-        summary="Crossref DOI metadata & citation counts ($0)",
+        summary="Crossref DOI metadata, work types, license/content links & citation counts ($0)",
         estimated_cost_usd=0.0,
         default_ttl_s=86400,
         params_schema={"query": "str", "limit": "int=8"},
@@ -593,15 +598,22 @@ SOURCES: dict[str, SourceSpec] = {
         pack="gov",
         tier="tier1_free",
         provider="bls",
-        summary="BLS Public Data API v1 keyless (optional BLS_API_KEY -> v2) with CPI/OEWS/JOLTS presets & SOC wages ($0)",
+        summary="BLS Public Data API v1/v2 timeseries (CPI/OEWS/JOLTS & SOC wages) plus QCEW local area/industry CSV slices ($0)",
         estimated_cost_usd=0.0,
         default_ttl_s=21600,
         params_schema={
+            "dataset": "str=timeseries|qcew",
             "series_id": "str=CPI (or CPI_CORE|UNEMPLOYMENT|PAYROLLS|HOURLY_EARNINGS|JOLTS_OPENINGS|TRUCK_DRIVERS_WAGE|SOFTWARE_DEVS_WAGE or raw ID)",
             "start_year": "int|None",
             "end_year": "int|None",
             "soc": "str|None (6-digit OEWS SOC e.g. 53-3032)",
             "oews_metric": "str=annual_mean|hourly_mean|annual_median|hourly_median|employment",
+            "area_fips": "str|None (QCEW e.g. 06073)",
+            "industry_code": "str|None (QCEW NAICS e.g. 484)",
+            "own_code": "str|None (QCEW 0..9; 5=Private)",
+            "size_code": "str|None (QCEW 0..9)",
+            "year": "int|None (QCEW year)",
+            "quarter": "str|None (QCEW 1|2|3|4)",
             "limit": "int=24",
         },
     ),
@@ -762,8 +774,8 @@ def _coerce_kwargs(fn: Callable[..., Any], params: dict[str, Any]) -> dict[str, 
                     continue
                 except ValueError:
                     pass
-            if "bool" in ann and v.lower() in ("true", "false", "1", "0"):
-                coerced[k] = v.lower() in ("true", "1")
+            if "bool" in ann and v.lower() in ("true", "false", "1", "0", "yes", "no"):
+                coerced[k] = v.lower() in ("true", "1", "yes")
                 continue
             if "list" in ann and "," in v:
                 coerced[k] = [x.strip() for x in v.split(",") if x.strip()]

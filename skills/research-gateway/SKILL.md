@@ -16,6 +16,14 @@ Use when a question needs external evidence, prior local research, or an evidenc
 6. Write `SYNTHESIS.tokens.md` with stream citations, explicitly challenge the recommendation, and complete `PLAN.md` with facts, gaps, alternatives, tests, cost, and rollback.
 7. Run the generated `finalize.sh`. Deliver the verified synthesis, completed plan, source ledger and HTML review as files. A passing citation checker does not prove the conclusion or authorize publication.
 
+## Exact records and coverage
+
+- Use `macro.bls` with `dataset=qcew`, `area_fips=06073`, `industry_code=484`, `own_code=5`, `year=2025`, and `quarter=1` for a local industry slice. These are industry aggregates, not occupational pay offers. Only quarterly slices (1–4) are supported; annual CSV uses a different schema. Nonzero size classes need the separate BLS size-slice API and are rejected here. Suppressed employment/wages stay unavailable; published establishment counts are retained.
+- Use `kyb.gleif_lei` with `lei=<LEI>` and optional `include_relationships=true` (applies to exact-LEI mode only, not name search) for typed legal/HQ addresses and accounting-consolidation relationships. They are not beneficial ownership. Check relationship availability and pagination before drawing conclusions from empty lists.
+- Use `research.pubmed` with `pmid=<digits>` or `pmcid=PMC<digits>` for exact article metadata and available body excerpts. Both IDs, when supplied, must identify the same article. Check `full_text_status`, `body_retrieved`, `body_truncated`, and license evidence; accessible text is not automatic permission to redistribute it.
+- For `jobs.ats_board`, follow `next_offset` rather than computing it from displayed counts. SmartRecruiters offsets refer to upstream postings; other providers use offsets into filtered results. A filter may cover only the fetched page. An unknown upstream total remains unknown.
+- Check coverage warnings and units in every result. Missing BLS years, missing FRED observations, truncated sections, and partial Treasury pages are not complete histories. Treasury `limit` counts rows, not days.
+
 ## Offline acceptance
 
 Run this block in a fresh directory; it uses synthetic data and requires no credentials:

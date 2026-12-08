@@ -45,7 +45,7 @@ Some sites block automated access or require JavaScript/login. Those still need 
 
 ## What is included
 
-- 50 source adapters: public web and RSS/Atom feeds, company filings and economic data, government/regulatory/nonprofit/public-macro data (`gov` pack: Federal Register, eCFR, USAspending, ProPublica 990s, BLS, Treasury Fiscal Data), developer tools and package registries (`deps.dev`, Homebrew, PyPI/npm/crates, CISA KEV), AI hub (`ai.huggingface`), academic indexes, public discussions (Reddit/YouTube/HN/Bluesky), archives, and optional metered providers (Exa, Brave, Serper verticals).
+- 50 source adapters: public web and RSS/Atom feeds, company filings, GLEIF LEI detail/Level 2 accounting-consolidation relationships, ATS job boards with pagination metadata, and economic data, government/regulatory/nonprofit/public-macro data (`gov` pack: Federal Register, eCFR, USAspending, ProPublica 990s, BLS timeseries & QCEW local industry CSV slices, Treasury Fiscal Data), developer tools and package registries (`deps.dev`, Homebrew, PyPI/npm/crates, CISA KEV), AI hub (`ai.huggingface`), academic indexes & PubMed/PMC JATS full-text/license retrieval, public discussions (Reddit/YouTube/HN/Bluesky), archives, and optional metered providers (Exa, Brave, Serper verticals).
 - Four multi-source workflows: company dossier, topic sweep, parallel URL reading, and academic scan.
 - Page extraction: native Markdown when offered, HTML extraction, PDF conversion, and a Chrome-TLS fallback. Other document formats depend on installed MarkItDown extras.
 - Developer-documentation discovery and GitHub issue/PR retrieval with author-association metadata.
