@@ -5,6 +5,9 @@ Exposes progressive discovery instead of dumping 35+ schemas into LLM context:
   2. describe_source  — get exact parameter schema, tier, and cost quote
   3. call_source      — execute any source with compact Markdown/JSON output
   4. run_recipe       — run a parallel composite deep-research workflow
+
+Spend scope: one Gateway (one run_id) serves the whole server lifetime, so RGW_RUN_CAP_USD caps
+cumulative paid spend until the server restarts (set RGW_RUN_ID to share a run with a parent).
 """
 from __future__ import annotations
 

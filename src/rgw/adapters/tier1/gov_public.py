@@ -23,7 +23,8 @@ import httpx
 from bs4 import BeautifulSoup
 
 from rgw.adapters.search_providers import load_env_key
-from rgw.core.models import Citation, Envelope, estimate_tokens, sha256_text, utc_now_iso
+from rgw.adapters.tier1.company_finance import _is_html_response, _sanitize_nested
+from rgw.core.models import Citation, Envelope, utc_now_iso
 from rgw.core.sanitizer import sanitize_text, sanitize_markdown
 
 _GOV_UA = {"User-Agent": "ResearchGateway/0.1", "Accept": "application/json"}
@@ -32,8 +33,9 @@ _ECFR_TITLES_CACHE: dict[str, Any] = {"fetched_at": 0.0, "titles": []}
 _TREASURY_PATH_RE = re.compile(r"^v[12]/[a-z0-9_/-]+$")
 
 BLS_PRESETS: dict[str, tuple[str, str]] = {
-    "CPI": ("CUUR0000SA0", "CPI-U All Items (US City Average)"),
-    "CPI_CORE": ("CUUR0000SA0L1E", "CPI-U Less Food & Energy"),
+    # CUUR = not seasonally adjusted (CUSR would be SA); FRED's CPI preset (CPIAUCSL) is the SA series.
+    "CPI": ("CUUR0000SA0", "CPI-U All Items (US City Average), Index 1982-84=100, Not Seasonally Adjusted"),
+    "CPI_CORE": ("CUUR0000SA0L1E", "CPI-U Less Food & Energy, Index 1982-84=100, Not Seasonally Adjusted"),
     "UNEMPLOYMENT": ("LNS14000000", "Unemployment Rate (Seasonally Adjusted)"),
     "PAYROLLS": ("CES0000000001", "Total Nonfarm Payrolls (Thousands)"),
     "HOURLY_EARNINGS": ("CES0500000003", "Private Average Hourly Earnings ($)"),
@@ -68,35 +70,30 @@ _USASPENDING_AWARD_GROUPS: dict[str, list[str]] = {
     "direct_payments": ["06", "10"],
     "other": ["09", "11"],
 }
-
-
-def _clean_strings(value: Any) -> Any:
-    if isinstance(value, str):
-        return sanitize_text(value)[0]
-    if isinstance(value, list):
-        return [_clean_strings(v) for v in value]
-    if isinstance(value, dict):
-        return {sanitize_text(str(k))[0]: _clean_strings(v) for k, v in value.items()}
-    return value
+_USASPENDING_AMOUNT_FIELD: dict[str, str] = {"loans": "Loan Value"}  # every other group uses "Award Amount"
 
 
 def _finish(env: Envelope) -> Envelope:
+    """Sanitize markdown/data/citations/error; finalize() then hashes the sanitized markdown."""
     if env.markdown is not None:
         env.markdown, env.sanitizer_stats = sanitize_markdown(env.markdown)
-        env.content_hash = sha256_text(env.markdown)
-        env.tokens_est = estimate_tokens(env.markdown)
-    env.data = _clean_strings(env.data)
-    env.citations = [Citation(**_clean_strings(c.model_dump())) for c in env.citations]
+    env.data = _sanitize_nested(env.data)
+    env.citations = [Citation(**_sanitize_nested(c.model_dump())) for c in env.citations]
     if env.error:
         env.error = sanitize_text(env.error)[0]
     return env.finalize()
 
 
+def _strip_html(text: str) -> str:
+    """Plain text from upstream snippets that embed highlight markup (e.g. eCFR <strong>)."""
+    if "<" in text:
+        text = BeautifulSoup(text, "html.parser").get_text()  # inline <strong> highlights: no separator, or "service ." appears
+    return sanitize_text(" ".join(text.split()))[0]
+
+
 def _parse_json_safe(resp: httpx.Response, label: str) -> Any:
     """Reject silent HTTP 200 HTML error/key-missing traps before returning JSON."""
-    ctype = (resp.headers.get("content-type") or "").lower()
-    body_head = (resp.text or "").lstrip()[:200].lower()
-    if "html" in ctype or body_head.startswith("<!doctype html") or body_head.startswith("<html"):
+    if _is_html_response(resp):
         raise ValueError(f"{label} returned HTML instead of JSON (HTTP {resp.status_code})")
     raw = resp.json()
     if not isinstance(raw, dict) or raw.get("error") or raw.get("errors"):
@@ -187,8 +184,6 @@ def gov_federal_register(
                 ok=True,
                 source="gov.federal_register",
                 fetched_at=now,
-                content_hash=sha256_text(md),
-                tokens_est=estimate_tokens(md),
                 latency_ms=int((time.monotonic() - t0) * 1000),
                 stage="federal_register_doc",
                 citations=[Citation(url=html_url, title=title, fetched_at=now)],
@@ -216,8 +211,12 @@ def gov_federal_register(
         r.raise_for_status()
         raw = _parse_json_safe(r, "Federal Register")
         results = _records(raw, "results", ("document_number", "title"))
-        items, citations, md_lines = [], [], [f"# Federal Register Search: {q or ag or dt}", ""]
-        for doc in results[: max(1, min(limit, 50))]:
+        shown = results[: max(1, min(limit, 50))]
+        total = raw.get("count")
+        # The API caps `count` at 10,000; report that as a lower bound.
+        total_lbl = f"≥{total:,}" if isinstance(total, int) and total >= 10000 else str(total if total is not None else "unknown")
+        items, citations, md_lines = [], [], [f"# Federal Register Search: {q or ag or dt}", f"Showing {len(shown)} of {total_lbl} documents.", ""]
+        for doc in shown:
             title = sanitize_text(str(doc.get("title") or ""))[0]
             abstract = sanitize_text(str(doc.get("abstract") or ""))[0][:300]
             dnum = str(doc.get("document_number") or "")
@@ -245,12 +244,10 @@ def gov_federal_register(
             ok=True,
             source="gov.federal_register",
             fetched_at=now,
-            content_hash=sha256_text(md),
-            tokens_est=estimate_tokens(md),
             latency_ms=int((time.monotonic() - t0) * 1000),
             stage="federal_register_search",
             citations=citations,
-            data={"query": q, "total_count": raw.get("count"), "count": len(items), "items": items},
+            data={"query": q, "total_count": total, "count": len(items), "items": items},
             markdown=md,
         ))
     except Exception as exc:
@@ -327,8 +324,6 @@ def gov_ecfr(
                 ok=True,
                 source="gov.ecfr",
                 fetched_at=now,
-                content_hash=sha256_text(md),
-                tokens_est=estimate_tokens(md),
                 latency_ms=int((time.monotonic() - t0) * 1000),
                 stage="ecfr_titles",
                 citations=[Citation(url=url, title="eCFR Titles", fetched_at=now)],
@@ -389,8 +384,6 @@ def gov_ecfr(
                 ok=True,
                 source="gov.ecfr",
                 fetched_at=now,
-                content_hash=sha256_text(md),
-                tokens_est=estimate_tokens(md),
                 latency_ms=int((time.monotonic() - t0) * 1000),
                 stage="ecfr_section",
                 citations=[Citation(url=cite_url, title=label, fetched_at=now)],
@@ -402,7 +395,9 @@ def gov_ecfr(
         if not q and not ag:
             return _finish(Envelope(ok=False, source="gov.ecfr", error="query or agency_slug is required for eCFR search"))
         per_page = max(1, min(limit * (2 if title is not None else 1), 25))
-        params_s: dict[str, Any] = {"per_page": str(per_page)}
+        # date=current: only text in force today. Without it the API also returns superseded
+        # versions (ends_on set), which would then be cited to /current/ URLs.
+        params_s: dict[str, Any] = {"per_page": str(per_page), "date": "current"}
         if q:
             params_s["query"] = q
         if ag:
@@ -426,11 +421,8 @@ def gov_ecfr(
             s_val = str(hier.get("section") or "")
             p_val = str(hier.get("part") or "")
             headings = rec.get("headings") or {}
-            heading_txt = sanitize_text(str(headings.get("section") or headings.get("part") or headings.get("title") or ""))[0]
-            excerpt_raw = str(rec.get("full_text_excerpt") or "")
-            if "<" in excerpt_raw:
-                excerpt_raw = BeautifulSoup(excerpt_raw, "html.parser").get_text(" ", strip=True)
-            excerpt = sanitize_text(" ".join(excerpt_raw.split()))[0][:300]
+            heading_txt = _strip_html(str(headings.get("section") or headings.get("part") or headings.get("title") or ""))
+            excerpt = _strip_html(str(rec.get("full_text_excerpt") or ""))[:300]
             ref = f"{t_val} CFR {s_val}" if (t_val and s_val) else (f"{t_val} CFR Part {p_val}" if (t_val and p_val) else f"Title {t_val}")
             if t_val and s_val:
                 cite_url = f"https://www.ecfr.gov/current/title-{t_val}/section-{s_val}"
@@ -454,17 +446,17 @@ def gov_ecfr(
                 md_lines.append(f"  {excerpt}")
             if len(items) >= max(1, min(limit, 25)):
                 break
+        total = (raw.get("meta") or {}).get("total_count")
+        md_lines.insert(1, f"Showing {len(items)} of {total if total is not None else 'unknown'} matches in current text (superseded versions excluded).")
         md = "\n".join(md_lines)
         return _finish(Envelope(
             ok=True,
             source="gov.ecfr",
             fetched_at=now,
-            content_hash=sha256_text(md),
-            tokens_est=estimate_tokens(md),
             latency_ms=int((time.monotonic() - t0) * 1000),
             stage="ecfr_search",
             citations=citations,
-            data={"query": q, "title_filter": title, "coverage": coverage, "upstream_rows_examined": len(results), "count": len(items), "items": items},
+            data={"query": q, "title_filter": title, "coverage": coverage, "upstream_rows_examined": len(results), "total_count": total, "count": len(items), "items": items},
             markdown=md,
         ))
     except Exception as exc:
@@ -510,26 +502,33 @@ def gov_usaspending(
             today = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%d")
             filters["time_period"] = [{"start_date": (start_date or "2015-01-01").strip(), "end_date": (end_date or today).strip()}]
 
+        # Loan awards have no "Award Amount" (upstream 400s); their face value is "Loan Value".
+        amount_field = _USASPENDING_AMOUNT_FIELD.get(at, "Award Amount")
+        lim = max(1, min(limit, 50))
         payload = {
             "filters": filters,
-            "fields": ["Award ID", "Recipient Name", "Start Date", "End Date", "Award Amount", "Awarding Agency", "Description", "generated_internal_id"],
-            "limit": max(1, min(limit, 50)),
+            "fields": ["Award ID", "Recipient Name", "Start Date", "End Date", amount_field, "Awarding Agency", "Description", "generated_internal_id"],
+            "limit": lim,
             "page": 1,
-            "sort": "Award Amount",
+            "sort": amount_field,
             "order": "desc",
         }
         r = httpx.post("https://api.usaspending.gov/api/v2/search/spending_by_award/", json=payload, headers=_GOV_UA, timeout=timeout)
         r.raise_for_status()
         raw = _parse_json_safe(r, "USAspending")
         rows = _records(raw, "results", ("Award ID", "Recipient Name"))
+        has_more = (raw.get("page_metadata") or {}).get("hasNext")
         now = utc_now_iso()
-        items, citations, md_lines = [], [], [f"# USAspending ({at}): {q or rec or ag}", ""]
+        items, citations, md_lines = [], [], [f"# USAspending ({at}): {q or rec or ag} — top {len(rows)} by {amount_field} (desc)"]
+        if has_more:
+            md_lines.append(f"Showing {len(rows)} awards; more results upstream (has_more=true). This is the largest-{amount_field} page, not the full set.")
+        md_lines.append("")
         for row in rows:
             award_id = str(row.get("Award ID") or "")
             recip = sanitize_text(str(row.get("Recipient Name") or ""))[0]
             awarding = sanitize_text(str(row.get("Awarding Agency") or ""))[0]
             desc = sanitize_text(str(row.get("Description") or ""))[0][:240]
-            amt = row.get("Award Amount")
+            amt = row.get(amount_field)
             gen_id = str(row.get("generated_internal_id") or "")
             url = f"https://www.usaspending.gov/award/{urllib.parse.quote(gen_id, safe='')}" if gen_id else "https://www.usaspending.gov/search"
             item = {
@@ -553,12 +552,10 @@ def gov_usaspending(
             ok=True,
             source="gov.usaspending",
             fetched_at=now,
-            content_hash=sha256_text(md),
-            tokens_est=estimate_tokens(md),
             latency_ms=int((time.monotonic() - t0) * 1000),
             stage="usaspending_awards",
             citations=citations,
-            data={"award_type": at, "count": len(items), "items": items},
+            data={"award_type": at, "amount_field": amount_field, "sort": f"{amount_field} desc", "has_more": has_more, "count": len(items), "items": items},
             markdown=md,
         ))
     except Exception as exc:
@@ -633,8 +630,6 @@ def org_nonprofit_990(
                 ok=True,
                 source="org.nonprofit_990",
                 fetched_at=now,
-                content_hash=sha256_text(md),
-                tokens_est=estimate_tokens(md),
                 latency_ms=int((time.monotonic() - t0) * 1000),
                 stage="propublica_990_org",
                 citations=citations,
@@ -683,8 +678,6 @@ def org_nonprofit_990(
             ok=True,
             source="org.nonprofit_990",
             fetched_at=now,
-            content_hash=sha256_text(md),
-            tokens_est=estimate_tokens(md),
             latency_ms=int((time.monotonic() - t0) * 1000),
             stage="propublica_990_search",
             citations=citations,
@@ -773,9 +766,7 @@ def _macro_bls_qcew(
     r.raise_for_status()
     if len(r.content) > _QCEW_MAX_BYTES:
         raise ValueError(f"QCEW CSV exceeded {_QCEW_MAX_BYTES} byte safety cap")
-    ctype = (r.headers.get("content-type") or "").lower()
-    head = (r.text or "").lstrip()[:200].lower()
-    if "html" in ctype or head.startswith("<!doctype html") or head.startswith("<html"):
+    if _is_html_response(r):
         raise ValueError(f"BLS QCEW returned HTML instead of CSV (HTTP {r.status_code})")
 
     reader = csv.DictReader(io.StringIO(r.text))
@@ -863,8 +854,6 @@ def _macro_bls_qcew(
         ok=True,
         source="macro.bls",
         fetched_at=now,
-        content_hash=sha256_text(md),
-        tokens_est=estimate_tokens(md),
         latency_ms=int((time.monotonic() - t0) * 1000),
         stage="bls_qcew",
         citations=[Citation(url=url, title=f"BLS QCEW {yr} {qtr_label} ({area or ind})", fetched_at=now)],
@@ -893,6 +882,14 @@ def _macro_bls_qcew(
         },
         markdown=md,
     ))
+
+
+def _bls_value_md(pt: dict[str, Any]) -> str:
+    """BLS observation for markdown: missing values say why (footnote), preliminary ones carry (P)."""
+    if pt["missing"]:
+        why = "; ".join(f"{n['code'] or ''}: {n['text'] or ''}".strip(": ") for n in pt["footnotes"])
+        return f"n/a (missing{': ' + why if why else ''})"
+    return f"{pt['value']}{' (P)' if pt['preliminary'] else ''}"
 
 
 def macro_bls(
@@ -964,7 +961,8 @@ def macro_bls(
         if not series_ids:
             return _finish(Envelope(ok=False, source="macro.bls", error="series_id (or preset/soc) is required"))
         max_series = 50 if api_key else 25
-        series_ids = series_ids[:max_series]
+        requested_n = len(series_ids)
+        series_ids, series_dropped = series_ids[:max_series], series_ids[max_series:]
 
         cur_year = _dt.datetime.now(_dt.timezone.utc).year
         ey = int(end_year) if end_year is not None else cur_year
@@ -1008,6 +1006,11 @@ def macro_bls(
         md_lines = [f"# BLS Public Data ({sy}–{ey}, {'v2 keyed' if api_key else 'v1 keyless'})", ""]
         if span_clamped:
             md_lines.append(f"Note: requested range {req_sy}–{ey} clamped to {sy}–{ey} (API span limit).")
+        if series_dropped:
+            md_lines.append(
+                f"Note: {requested_n} series requested; only the first {max_series} fetched "
+                f"(BLS {'keyed' if api_key else 'keyless'} per-request limit). Not fetched: {', '.join(series_dropped)}."
+            )
         if upstream_messages:
             md_lines.append("Upstream notices / missing data:")
             for msg in upstream_messages:
@@ -1026,17 +1029,24 @@ def macro_bls(
             sid = str(s.get("seriesID") or "")
             lbl = labels.get(sid, sid)
             all_pts = s.get("data") or []
-            covered_years = sorted({str(p.get("year")) for p in all_pts if p.get("year")})
-            missing_years = [str(y) for y in range(sy, ey + 1) if str(y) not in covered_years]
-            pts = [
-                {
+            upstream_years = {str(p.get("year")) for p in all_pts if p.get("year")}
+            missing_years = [str(y) for y in range(sy, ey + 1) if str(y) not in upstream_years]
+            pts = []
+            for p in all_pts[: max(1, min(limit, 120))]:  # BLS returns newest first
+                notes = [{"code": f.get("code"), "text": f.get("text")} for f in (p.get("footnotes") or [])
+                         if isinstance(f, dict) and (f.get("code") or f.get("text"))]
+                missing = str(p.get("value") or "").strip() in ("", "-")
+                pts.append({
                     "year": p.get("year"),
                     "period": p.get("period"),
                     "period_name": p.get("periodName"),
-                    "value": p.get("value"),
-                }
-                for p in all_pts[: max(1, min(limit, 120))]
-            ]
+                    "value": None if missing else p.get("value"),
+                    "missing": missing,
+                    "preliminary": any(n["code"] == "P" for n in notes),
+                    "footnotes": notes,
+                })
+            covered_years = sorted({str(p["year"]) for p in pts if p["year"]})  # years actually returned
+            truncated = len(all_pts) > len(pts)
             latest = pts[0] if pts else None
             s_url = f"https://data.bls.gov/timeseries/{urllib.parse.quote(sid, safe='')}"
             out_series.append({
@@ -1044,6 +1054,8 @@ def macro_bls(
                 "label": lbl,
                 "latest": latest,
                 "count": len(pts),
+                "total_observations": len(all_pts),
+                "truncated_by_limit": truncated,
                 "covered_years": covered_years,
                 "missing_years": missing_years,
                 "observations": pts,
@@ -1052,19 +1064,27 @@ def macro_bls(
             citations.append(Citation(url=s_url, title=f"BLS {sid} — {lbl}", fetched_at=now))
             md_lines.append(f"## {lbl} ({sid})")
             if latest:
-                md_lines.append(f"Latest: {latest['year']} {latest['period_name']} ({latest['period']}) = {latest['value']}")
+                md_lines.append(f"Latest: {latest['year']} {latest['period_name']} ({latest['period']}) = {_bls_value_md(latest)}")
+            if truncated:
+                md_lines.append(
+                    f"Showing {len(pts)} of {len(all_pts)} observations (limit={limit}); returned span "
+                    f"{pts[-1]['year']}-{pts[-1]['period']} to {pts[0]['year']}-{pts[0]['period']}. Older observations omitted."
+                )
             if missing_years:
                 md_lines.append(f"Missing years in requested range {sy}–{ey}: {', '.join(missing_years)} (partial coverage).")
+            gaps = [f"{pt['year']}-{pt['period']}" for pt in pts if pt["missing"]]
+            if gaps:
+                md_lines.append(f"Missing/unavailable observations ({len(gaps)}): {', '.join(gaps)} (value is null, not zero).")
+            if any(pt["preliminary"] for pt in pts):
+                md_lines.append("(P) = preliminary (BLS footnote P); subject to revision.")
             for pt in pts[:10]:
-                md_lines.append(f"- {pt['year']}-{pt['period']} ({pt['period_name']}): {pt['value']}")
+                md_lines.append(f"- {pt['year']}-{pt['period']} ({pt['period_name']}): {_bls_value_md(pt)}")
             md_lines.append("")
         md = "\n".join(md_lines).strip()
         return _finish(Envelope(
             ok=True,
             source="macro.bls",
             fetched_at=now,
-            content_hash=sha256_text(md),
-            tokens_est=estimate_tokens(md),
             latency_ms=int((time.monotonic() - t0) * 1000),
             stage="bls_v2" if api_key else "bls_v1",
             citations=citations,
@@ -1076,6 +1096,7 @@ def macro_bls(
                 "end_year": ey,
                 "span_clamped": span_clamped,
                 "series_count": len(out_series),
+                "series_dropped": series_dropped,
                 "series": out_series,
                 "messages": upstream_messages,
             },
@@ -1151,6 +1172,8 @@ def macro_treasury_fiscal(
         if ds_low in ("tga", "cash"):
             unit_desc = "millions of dollars ($1,000,000)" if units_fmt == "$1,000,000" else (units_fmt or "unspecified by upstream; raw values, do not infer scale")
             md_lines.append(f"Units: {unit_desc}")
+        if ds_low in ("mts", "deficit"):
+            md_lines.append("Units: dollars. Period = classification_desc row within the statement dated record_date.")
         if is_partial:
             extra = "; limit counts rows, not days" if ds_low in ("tga", "cash") else ""
             md_lines.append(
@@ -1186,6 +1209,16 @@ def macro_treasury_fiscal(
                     )
                 else:
                     md_lines.append(f"- {row.get('record_date')}: {acct} | Today: unavailable")
+            elif ds_low in ("mts", "deficit"):
+                rcpt, outly = row.get("current_month_gross_rcpt_amt"), row.get("current_month_gross_outly_amt")
+                try:
+                    kind = " (deficit)" if float(outly) > float(rcpt) else " (surplus)"
+                except (TypeError, ValueError):
+                    kind = ""
+                md_lines.append(
+                    f"- {row.get('record_date')} | {sanitize_text(str(row.get('classification_desc') or ''))[0]} | "
+                    f"Receipts ${rcpt} | Outlays ${outly} | Deficit/surplus ${row.get('current_month_dfct_sur_amt')}{kind}"
+                )
             elif ds_low == "auctions":
                 md_lines.append(
                     f"- {row.get('issue_date')} | {row.get('security_type')} {row.get('security_term')} | "
@@ -1200,8 +1233,6 @@ def macro_treasury_fiscal(
             ok=True,
             source="macro.treasury_fiscal",
             fetched_at=now,
-            content_hash=sha256_text(md),
-            tokens_est=estimate_tokens(md),
             latency_ms=int((time.monotonic() - t0) * 1000),
             stage=f"treasury_{ds_low}",
             citations=[Citation(url=cite_url, title=f"U.S. Treasury Fiscal Data — {label}", fetched_at=now)],

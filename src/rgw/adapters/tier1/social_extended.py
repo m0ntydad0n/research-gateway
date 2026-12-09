@@ -19,7 +19,7 @@ from typing import Any
 import httpx
 
 from rgw.adapters.search_providers import load_env_key
-from rgw.core.models import Citation, Envelope, estimate_tokens, sha256_text, utc_now_iso
+from rgw.core.models import Citation, Envelope, utc_now_iso
 from rgw.core.sanitizer import sanitize_markdown as sanitize_text
 
 _BROWSER_UA = (
@@ -244,8 +244,6 @@ def social_reddit_search(
             ok=True,
             source="social.reddit_search",
             fetched_at=now,
-            content_hash=sha256_text(md),
-            tokens_est=estimate_tokens(md),
             latency_ms=int((time.monotonic() - t0) * 1000),
             stage=stage,
             citations=citations,
@@ -359,7 +357,16 @@ def social_reddit_thread(
             rp = c.get("https://arctic-shift.photon-reddit.com/api/posts/ids", params={"ids": post_id}, headers=hdrs, timeout=15.0)
             rp.raise_for_status()
             p_rows = (rp.json().get("data") or [])
-            post_obj = p_rows[0] if p_rows else {"id": post_id, "subreddit": sub_hint or ""}
+            if not p_rows:
+                # A placeholder "Reddit Post {id}" with 0 comments would read as a real empty thread.
+                return Envelope(
+                    ok=False,
+                    source="social.reddit_thread",
+                    latency_ms=int((time.monotonic() - t0) * 1000),
+                    stage=stage,
+                    error=f"post {post_id} not found in archive ({fallback_reason})",
+                ).finalize()
+            post_obj = p_rows[0]
             rc = c.get(
                 "https://arctic-shift.photon-reddit.com/api/comments/search",
                 params={"link_id": f"t3_{post_id}", "limit": clim},
@@ -419,8 +426,6 @@ def social_reddit_thread(
             ok=True,
             source="social.reddit_thread",
             fetched_at=now,
-            content_hash=sha256_text(md),
-            tokens_est=estimate_tokens(md),
             latency_ms=int((time.monotonic() - t0) * 1000),
             stage=stage,
             citations=[Citation(url=url, title=f"r/{sr}: {title}", fetched_at=now, snippet=body[:200])],
@@ -598,8 +603,6 @@ def social_youtube_channel(
             ok=True,
             source="social.youtube_channel",
             fetched_at=now,
-            content_hash=sha256_text(md),
-            tokens_est=estimate_tokens(md),
             latency_ms=int((time.monotonic() - t0) * 1000),
             stage="youtube_innertube_browse",
             citations=citations,
@@ -665,8 +668,6 @@ def social_youtube_video(video: str, *, client: httpx.Client | None = None) -> E
             ok=True,
             source="social.youtube_video",
             fetched_at=now,
-            content_hash=sha256_text(md),
-            tokens_est=estimate_tokens(md),
             latency_ms=int((time.monotonic() - t0) * 1000),
             stage="youtube_watch_meta",
             citations=[Citation(url=url, title=f"{title} ({author})", fetched_at=now, snippet=desc[:200])],
@@ -753,8 +754,6 @@ def social_youtube_search(query: str, limit: int = 10, *, client: httpx.Client |
             ok=True,
             source="social.youtube_search",
             fetched_at=now,
-            content_hash=sha256_text(md),
-            tokens_est=estimate_tokens(md),
             latency_ms=int((time.monotonic() - t0) * 1000),
             stage="youtube_innertube_search",
             citations=citations,

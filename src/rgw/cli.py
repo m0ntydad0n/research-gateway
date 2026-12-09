@@ -246,7 +246,12 @@ def quote(
 ) -> None:
     """Dry-run cost & cache-TTL quote ($0)."""
     gw = Gateway()
-    typer.echo(json.dumps(gw.quote(source, calls=calls).model_dump(), indent=2))
+    try:
+        q = gw.quote(source, calls=calls)
+    except KeyError as exc:
+        typer.echo(json.dumps({"ok": False, "error": exc.args[0], "hint": "rgw sources"}, indent=2))
+        raise typer.Exit(code=2)
+    typer.echo(json.dumps(q.model_dump(), indent=2))
 
 
 @app.command()

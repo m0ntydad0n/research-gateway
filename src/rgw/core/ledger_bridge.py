@@ -1,81 +1,42 @@
 """Direct rgw -> grounded-citations ledger bridge (schema v1 compatible).
 
-Writes verified URLs, titles, timestamps, source_tier, retrieved_body, artifact_path,
-and content_hash straight into grounded-citations' ledger.json using the exact same
-URL normalization and O_EXCL lockfile semantics as sources.py.
+Writes verified URLs, titles, timestamps, source_tier and retrieved_body into the
+citation ledger.json, reusing rgw.research.sources' URL normalization, O_EXCL lockfile,
+load/save and max(id)+1 id rule.  ``artifact_path``/``content_hash`` are written only
+for a page whose body was actually read (``web.read`` with a non-thin body), so
+``sources.py quote`` can bind a quote to the exact bytes that source id read.
 """
 from __future__ import annotations
 
-import json
 import os
 import pathlib
-import time
 from typing import Any
 
 from rgw.core.models import Envelope, utc_now_iso
 from rgw.core.source_tiers import classify_source_tier
-
-SCHEMA_VERSION = 1
+from rgw.research.sources import _LedgerLock, load_ledger, normalize_url, save_ledger
 
 # Sources whose citations represent directly fetched full bodies (not mere search snippets)
 BODY_RETRIEVAL_SOURCES = {"web.read"}
+# Listings of other documents (search results, feeds, aggregators, recipes that combine them):
+# an entry first known from one of these was seen as a title/snippet, not read.
+LISTING_SOURCES = {
+    "news.gdelt", "hn.search", "web.feed_read", "github.search", "social.bluesky",
+    "social.reddit_public", "social.reddit_search", "social.youtube_search",
+}
 
 
-def normalize_url(url: str) -> str:
-    """Match grounded-citations/scripts/sources.py normalize_url exactly."""
-    u = (url or "").strip()
-    if "#" in u:
-        u = u.split("#", 1)[0]
-    stripped = u.rstrip("/")
-    return stripped or u
-
-
-class _LedgerLock:
-    """Cross-process O_EXCL lockfile identical to sources.py."""
-
-    def __init__(self, path: pathlib.Path, timeout: float = 5.0) -> None:
-        self.lock_path = path.with_suffix(path.suffix + ".lock")
-        self.timeout = timeout
-        self.fd: int | None = None
-
-    def __enter__(self) -> "_LedgerLock":
-        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
-        deadline = time.monotonic() + self.timeout
-        while True:
-            try:
-                self.fd = os.open(str(self.lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-                return self
-            except FileExistsError:
-                if time.monotonic() >= deadline:
-                    raise TimeoutError(f"Citation ledger is locked: {self.lock_path}")
-                time.sleep(0.05)
-
-    def __exit__(self, *_exc: object) -> None:
-        if self.fd is not None:
-            try:
-                os.close(self.fd)
-            except OSError:
-                pass
-        try:
-            self.lock_path.unlink()
-        except OSError:
-            pass
+def _is_snippet_source(source: str) -> bool:
+    return source.startswith(("search.", "recipe.")) or source in LISTING_SOURCES
 
 
 def _load_ledger(path: pathlib.Path) -> dict[str, Any]:
-    if not path.exists():
-        return {"version": SCHEMA_VERSION, "sources": []}
-    data = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(data, dict) or not isinstance(data.get("sources"), list):
-        raise ValueError(f"Invalid citation ledger format at {path}")
-    return data
-
-
-def _save_ledger(path: pathlib.Path, data: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + f".tmp{os.getpid()}")
-    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    # sources.load_ledger exits the process on a corrupt ledger (CLI semantics); library
+    # callers (router, daemon, MCP server) get an ordinary exception instead.
+    try:
+        return load_ledger(path)
+    except SystemExit as exc:
+        raise ValueError(str(exc)) from None
 
 
 def resolve_rgw_ledger_path(explicit: pathlib.Path | str | None = None) -> pathlib.Path | None:
@@ -92,6 +53,10 @@ def resolve_rgw_ledger_path(explicit: pathlib.Path | str | None = None) -> pathl
     return None
 
 
+def _is_web_url(u: Any) -> bool:
+    return isinstance(u, str) and (u.startswith("http://") or u.startswith("https://"))
+
+
 def register_envelope_to_ledger(
     env: Envelope,
     ledger_path: pathlib.Path | str,
@@ -106,7 +71,13 @@ def register_envelope_to_ledger(
         return []
 
     path = pathlib.Path(ledger_path).expanduser()
-    is_body = retrieved_body if retrieved_body is not None else (env.source in BODY_RETRIEVAL_SOURCES and bool(env.raw_artifact_path))
+    data = env.data if isinstance(env.data, dict) else {}
+    # A thin/empty read (login wall, app shell, redirect stub) is not a read body.
+    is_body = retrieved_body if retrieved_body is not None else (
+        env.source in BODY_RETRIEVAL_SOURCES
+        and bool(env.raw_artifact_path)
+        and not data.get("thin_or_empty_warning")
+    )
 
     # Build candidate records from citations (deduplicated by normalized URL)
     candidates: list[dict[str, Any]] = []
@@ -128,14 +99,14 @@ def register_envelope_to_ledger(
         )
 
     # Fallback for web.read / single-URL envelopes if citations list was empty
-    if not candidates and isinstance(env.data, dict):
-        u = env.data.get("final_url") or env.data.get("url")
-        if isinstance(u, str) and (u.startswith("http://") or u.startswith("https://")):
+    if not candidates:
+        u = data.get("final_url") or data.get("url")
+        if _is_web_url(u):
             norm = normalize_url(u)
             candidates.append(
                 {
                     "url": norm,
-                    "title": str(env.data.get("title") or "").strip(),
+                    "title": str(data.get("title") or "").strip(),
                     "source_tier": env.source_tier or classify_source_tier(env.source, norm),
                     "fetched_at": env.fetched_at or utc_now_iso(),
                 }
@@ -144,61 +115,77 @@ def register_envelope_to_ledger(
     if not candidates:
         return []
 
+    # A read that redirected: the id the agent already holds is the requested URL's.
+    requested = data.get("requested_url") if env.source in BODY_RETRIEVAL_SOURCES else None
+    redirected_from = normalize_url(requested) if _is_web_url(requested) else None
+    if redirected_from in seen_norm:
+        redirected_from = None
+
     assigned: list[dict[str, Any]] = []
+
+    def _upgrade(existing: dict[str, Any], cand: dict[str, Any]) -> None:
+        # Upgrade metadata without changing assigned ID
+        if cand["title"] and not existing.get("title"):
+            existing["title"] = cand["title"]
+        if cand["source_tier"] and not existing.get("source_tier"):
+            existing["source_tier"] = cand["source_tier"]
+        if is_body:
+            existing["retrieved_body"] = True
+            existing.pop("snippet_only", None)
+            if env.raw_artifact_path:
+                existing["artifact_path"] = env.raw_artifact_path
+            if env.content_hash:
+                existing["content_hash"] = env.content_hash
+        assigned.append(
+            {
+                "id": int(existing["id"]),
+                "url": existing["url"],
+                "title": existing.get("title", ""),
+                "retrieved_body": bool(existing.get("retrieved_body", False)),
+            }
+        )
+
     with _LedgerLock(path):
         ledger = _load_ledger(path)
         sources: list[dict[str, Any]] = ledger["sources"]
         by_url = {s["url"]: s for s in sources}
         next_id = max((int(s.get("id", 0)) for s in sources), default=0) + 1
 
+        if redirected_from and redirected_from in by_url:
+            _upgrade(by_url[redirected_from], candidates[0])
+            if is_body:
+                by_url[redirected_from]["read_url"] = candidates[0]["url"]  # what was actually read
+
         for cand in candidates:
             url = cand["url"]
             existing = by_url.get(url)
             if existing is not None:
-                # Upgrade metadata without changing assigned ID
-                if cand["title"] and not existing.get("title"):
-                    existing["title"] = cand["title"]
-                if cand["source_tier"] and not existing.get("source_tier"):
-                    existing["source_tier"] = cand["source_tier"]
-                if is_body:
-                    existing["retrieved_body"] = True
-                if env.raw_artifact_path and (is_body or not existing.get("artifact_path")):
-                    existing["artifact_path"] = env.raw_artifact_path
-                if env.content_hash and (is_body or not existing.get("content_hash")):
-                    existing["content_hash"] = env.content_hash
-                assigned.append(
-                    {
-                        "id": int(existing["id"]),
-                        "url": url,
-                        "title": existing.get("title", ""),
-                        "retrieved_body": bool(existing.get("retrieved_body", False)),
-                    }
-                )
-            else:
-                rec: dict[str, Any] = {
-                    "id": next_id,
-                    "url": url,
-                    "title": cand["title"],
-                    "added_at": cand["fetched_at"],
-                    "source_tier": cand["source_tier"],
-                    "retrieved_body": bool(is_body),
-                }
+                _upgrade(existing, cand)
+                if redirected_from and is_body:
+                    existing.setdefault("redirected_from", redirected_from)
+                continue
+            rec: dict[str, Any] = {
+                "id": next_id,
+                "url": url,
+                "title": cand["title"],
+                "added_at": cand["fetched_at"],
+                "source_tier": cand["source_tier"],
+                "retrieved_body": bool(is_body),
+            }
+            if is_body:
                 if env.raw_artifact_path:
                     rec["artifact_path"] = env.raw_artifact_path
                 if env.content_hash:
                     rec["content_hash"] = env.content_hash
-                sources.append(rec)
-                by_url[url] = rec
-                assigned.append(
-                    {
-                        "id": next_id,
-                        "url": url,
-                        "title": rec["title"],
-                        "retrieved_body": rec["retrieved_body"],
-                    }
-                )
-                next_id += 1
+                if redirected_from:
+                    rec["redirected_from"] = redirected_from
+            elif _is_snippet_source(env.source):
+                rec["snippet_only"] = True
+            sources.append(rec)
+            by_url[url] = rec
+            assigned.append({"id": next_id, "url": url, "title": rec["title"], "retrieved_body": rec["retrieved_body"]})
+            next_id += 1
 
-        _save_ledger(path, ledger)
+        save_ledger(path, ledger)
 
     return assigned

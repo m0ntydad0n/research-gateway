@@ -13,8 +13,8 @@ from typing import Any
 
 import httpx
 
-from rgw.adapters.search_providers import PaymentRequiredError, load_env_key
-from rgw.core.models import Citation, Envelope, estimate_tokens, sha256_text, utc_now_iso
+from rgw.adapters.search_providers import PaymentRequiredError, failure_stage, load_env_key
+from rgw.core.models import Citation, Envelope, utc_now_iso
 from rgw.core.sanitizer import redact_secrets, sanitize_text
 
 BASE = "https://api.twitterapi.io"
@@ -82,9 +82,7 @@ def x_tweet_search(query: str, query_type: str = "Top", limit: int = 20, api_key
             source="x.tweet.search",
             tier="tier2_paid",
             fetched_at=now,
-            content_hash=sha256_text(md),
             cost_usd=cost,
-            tokens_est=estimate_tokens(md),
             latency_ms=int((time.monotonic() - t0) * 1000),
             stage="twitterapi_io",
             citations=citations,
@@ -94,7 +92,7 @@ def x_tweet_search(query: str, query_type: str = "Top", limit: int = 20, api_key
     except PaymentRequiredError:
         raise
     except Exception as exc:
-        return Envelope(ok=False, source="x.tweet.search", tier="tier2_paid", latency_ms=int((time.monotonic() - t0) * 1000), error=redact_secrets(str(exc), [key])).finalize()
+        return Envelope(ok=False, source="x.tweet.search", tier="tier2_paid", latency_ms=int((time.monotonic() - t0) * 1000), stage=failure_stage(exc), error=redact_secrets(str(exc), [key])).finalize()
 
 
 def x_user_info(username: str, api_key: str | None = None, client: httpx.Client | None = None) -> Envelope:
@@ -124,9 +122,7 @@ def x_user_info(username: str, api_key: str | None = None, client: httpx.Client 
             source="x.user.info",
             tier="tier2_paid",
             fetched_at=now,
-            content_hash=sha256_text(md),
             cost_usd=0.00018,
-            tokens_est=estimate_tokens(md),
             latency_ms=int((time.monotonic() - t0) * 1000),
             stage="twitterapi_io",
             citations=[Citation(url=url, title=f"@{info['username']}", fetched_at=now, snippet=bio[:180])],
@@ -136,7 +132,7 @@ def x_user_info(username: str, api_key: str | None = None, client: httpx.Client 
     except PaymentRequiredError:
         raise
     except Exception as exc:
-        return Envelope(ok=False, source="x.user.info", tier="tier2_paid", latency_ms=int((time.monotonic() - t0) * 1000), error=redact_secrets(str(exc), [key])).finalize()
+        return Envelope(ok=False, source="x.user.info", tier="tier2_paid", latency_ms=int((time.monotonic() - t0) * 1000), stage=failure_stage(exc), error=redact_secrets(str(exc), [key])).finalize()
 
 
 def x_tweet_thread(tweet_id: str, api_key: str | None = None, client: httpx.Client | None = None) -> Envelope:
@@ -155,9 +151,7 @@ def x_tweet_thread(tweet_id: str, api_key: str | None = None, client: httpx.Clie
             source="x.tweet.thread",
             tier="tier2_paid",
             fetched_at=now,
-            content_hash=sha256_text(md),
             cost_usd=cost,
-            tokens_est=estimate_tokens(md),
             latency_ms=int((time.monotonic() - t0) * 1000),
             stage="twitterapi_io",
             citations=citations,
@@ -167,7 +161,7 @@ def x_tweet_thread(tweet_id: str, api_key: str | None = None, client: httpx.Clie
     except PaymentRequiredError:
         raise
     except Exception as exc:
-        return Envelope(ok=False, source="x.tweet.thread", tier="tier2_paid", latency_ms=int((time.monotonic() - t0) * 1000), error=redact_secrets(str(exc), [key])).finalize()
+        return Envelope(ok=False, source="x.tweet.thread", tier="tier2_paid", latency_ms=int((time.monotonic() - t0) * 1000), stage=failure_stage(exc), error=redact_secrets(str(exc), [key])).finalize()
 
 
 def x_article(tweet_id: str, api_key: str | None = None, client: httpx.Client | None = None) -> Envelope:
@@ -189,9 +183,7 @@ def x_article(tweet_id: str, api_key: str | None = None, client: httpx.Client | 
             source="x.article",
             tier="tier2_paid",
             fetched_at=now,
-            content_hash=sha256_text(md),
             cost_usd=0.001,
-            tokens_est=estimate_tokens(md),
             latency_ms=int((time.monotonic() - t0) * 1000),
             stage="twitterapi_io",
             citations=[Citation(url=url, title=title, fetched_at=now, snippet=body[:200])],
@@ -201,4 +193,4 @@ def x_article(tweet_id: str, api_key: str | None = None, client: httpx.Client | 
     except PaymentRequiredError:
         raise
     except Exception as exc:
-        return Envelope(ok=False, source="x.article", tier="tier2_paid", latency_ms=int((time.monotonic() - t0) * 1000), error=redact_secrets(str(exc), [key])).finalize()
+        return Envelope(ok=False, source="x.article", tier="tier2_paid", latency_ms=int((time.monotonic() - t0) * 1000), stage=failure_stage(exc), error=redact_secrets(str(exc), [key])).finalize()

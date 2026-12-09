@@ -26,7 +26,7 @@ import dns.resolver
 import httpx
 from bs4 import BeautifulSoup
 
-from rgw.core.models import Citation, Envelope, estimate_tokens, sha256_text, utc_now_iso
+from rgw.core.models import Citation, Envelope, utc_now_iso
 from rgw.core.sanitizer import sanitize_markdown, sanitize_text
 from rgw.core.ssrf import SSRFBlockedError, safe_fetch, validate_url_syntax
 from rgw.extract.pipeline import extract_url
@@ -125,8 +125,6 @@ def intel_domain_rdap_dns_ct(domain: str, include_ct: bool = True, include_tranc
         ok=True,
         source="intel.domain_rdap_dns_ct",
         fetched_at=now,
-        content_hash=sha256_text(md),
-        tokens_est=estimate_tokens(md),
         latency_ms=int((time.monotonic() - t0) * 1000),
         stage="rdap_dns_ct",
         citations=[Citation(url=f"https://rdap.org/domain/{dom}", title=f"RDAP/DNS: {dom}", fetched_at=now)],
@@ -194,8 +192,6 @@ def github_repo_intel(repo: str) -> Envelope:
             ok=True,
             source="github.repo_intel",
             fetched_at=now,
-            content_hash=sha256_text(md),
-            tokens_est=estimate_tokens(md),
             latency_ms=int((time.monotonic() - t0) * 1000),
             stage="github_api",
             citations=[Citation(url=info["url"], title=info["full_name"], fetched_at=now, snippet=desc)],
@@ -237,8 +233,6 @@ def github_search(query: str, sort: str = "stars", limit: int = 10, scope: str =
                 ok=True,
                 source="github.search",
                 fetched_at=now,
-                content_hash=sha256_text(md),
-                tokens_est=estimate_tokens(md),
                 latency_ms=int((time.monotonic() - t0) * 1000),
                 stage="github_code_search",
                 citations=citations,
@@ -273,8 +267,6 @@ def github_search(query: str, sort: str = "stars", limit: int = 10, scope: str =
             ok=True,
             source="github.search",
             fetched_at=now,
-            content_hash=sha256_text(md),
-            tokens_est=estimate_tokens(md),
             latency_ms=int((time.monotonic() - t0) * 1000),
             stage="github_api",
             citations=citations,
@@ -337,8 +329,6 @@ def hn_search(query: str, limit: int = 10, tags: str = "story") -> Envelope:
             ok=True,
             source="hn.search",
             fetched_at=now,
-            content_hash=sha256_text(md),
-            tokens_est=estimate_tokens(md),
             latency_ms=int((time.monotonic() - t0) * 1000),
             stage="hn_algolia",
             citations=citations,
@@ -454,8 +444,6 @@ def github_issues_prs(
             ok=True,
             source="github.issues_prs",
             fetched_at=now,
-            content_hash=sha256_text(md),
-            tokens_est=estimate_tokens(md),
             latency_ms=int((time.monotonic() - t0) * 1000),
             stage="github_api",
             sanitizer_stats={"comments_removed": total_comments_removed, "invisible_chars_removed": total_inv_removed},
@@ -751,8 +739,6 @@ def web_docs_scan(
             ok=len(citations) > 0,
             source="web.docs_scan",
             fetched_at=now,
-            content_hash=sha256_text(md),
-            tokens_est=estimate_tokens(md),
             latency_ms=int((time.monotonic() - t0) * 1000),
             stage=f"docs_{index_source}",
             citations=citations,
@@ -903,8 +889,6 @@ def registry_package(ecosystem: str, name: str) -> Envelope:
             ok=True,
             source="registry.package",
             fetched_at=now,
-            content_hash=sha256_text(md),
-            tokens_est=estimate_tokens(md),
             latency_ms=int((time.monotonic() - t0) * 1000),
             stage=f"registry_{eco}",
             citations=[Citation(url=data["home_page"], title=f"{data['name']} {data['version']}", fetched_at=now)],
@@ -920,8 +904,12 @@ _CISA_KEV_CACHE: tuple[float, dict[str, dict[str, Any]]] | None = None
 _CISA_KEV_TTL_S = 3600.0
 
 
-def _load_cisa_kev() -> dict[str, dict[str, Any]]:
-    """Load CISA KEV catalog keyed by uppercase CVE ID (1-hour in-process cache; fails open to empty dict)."""
+def _load_cisa_kev() -> dict[str, dict[str, Any]] | None:
+    """Load CISA KEV catalog keyed by uppercase CVE ID (1-hour in-process cache).
+
+    Returns None when the feed is unreachable and nothing is cached: KEV status is then
+    unknown, which callers must not report as "not in KEV".
+    """
     global _CISA_KEV_CACHE
     now_m = time.monotonic()
     if _CISA_KEV_CACHE is not None and (now_m - _CISA_KEV_CACHE[0]) < _CISA_KEV_TTL_S:
@@ -937,7 +925,7 @@ def _load_cisa_kev() -> dict[str, dict[str, Any]]:
         _CISA_KEV_CACHE = (now_m, by_cve)
         return by_cve
     except Exception:
-        return _CISA_KEV_CACHE[1] if _CISA_KEV_CACHE is not None else {}
+        return _CISA_KEV_CACHE[1] if _CISA_KEV_CACHE is not None else None
 
 
 def security_cve_osv_kev(query: str, ecosystem: str | None = None, limit: int = 10, kev_only: bool = False) -> Envelope:
@@ -947,7 +935,17 @@ def security_cve_osv_kev(query: str, ecosystem: str | None = None, limit: int = 
     q = query.strip()
     try:
         items, citations = [], []
-        kev_map = _load_cisa_kev()
+        extra: dict[str, Any] = {}
+        kev_loaded = _load_cisa_kev()
+        kev_known = kev_loaded is not None
+        kev_map = kev_loaded or {}
+        if kev_only and not kev_known:
+            return Envelope(ok=False, source="security.cve_osv_kev", latency_ms=int((time.monotonic() - t0) * 1000),
+                            error="CISA KEV catalog unavailable (feed fetch failed); cannot list known-exploited CVEs").finalize()
+
+        def kev_flag(hit: dict[str, Any] | None) -> bool | None:
+            return (hit is not None) if kev_known else None
+
         if kev_only:
             ql = q.lower()
             matched_kev = [
@@ -985,15 +983,20 @@ def security_cve_osv_kev(query: str, ecosystem: str | None = None, limit: int = 
         elif ecosystem:
             r = httpx.post("https://api.osv.dev/v1/query", json={"package": {"name": q, "ecosystem": ecosystem}}, timeout=15.0)
             r.raise_for_status()
-            vulns = (r.json().get("vulns") or [])[:limit]
-            md_lines = [f"# OSV Vulnerabilities: {ecosystem}/{q} ({len(vulns)} shown)", ""]
+            raw = r.json()
+            all_vulns = raw.get("vulns") or []
+            vulns = all_vulns[:limit]
+            has_more = bool(raw.get("next_page_token"))
+            extra = {"total_returned": len(all_vulns), "has_more": has_more}
+            more = "; more pages upstream (next_page_token)" if has_more else ""
+            md_lines = [f"# OSV Vulnerabilities: {ecosystem}/{q} ({len(vulns)} of {len(all_vulns)} shown{more})", ""]
             for v in vulns:
                 vid = v.get("id", "")
                 aliases = v.get("aliases") or []
                 kev_hit = kev_map.get(vid.upper()) or next((kev_map[a.upper()] for a in aliases if a.upper() in kev_map), None)
                 summ = sanitize_text(v.get("summary") or (v.get("details") or "")[:180])[0]
                 url = f"https://osv.dev/vulnerability/{vid}"
-                rec = {"id": vid, "aliases": aliases, "in_cisa_kev": kev_hit is not None, "summary": summ, "modified": v.get("modified"), "url": url}
+                rec = {"id": vid, "aliases": aliases, "in_cisa_kev": kev_flag(kev_hit), "summary": summ, "modified": v.get("modified"), "url": url}
                 if kev_hit:
                     rec["kev_date_added"] = kev_hit.get("dateAdded")
                     rec["kev_due_date"] = kev_hit.get("dueDate")
@@ -1004,11 +1007,25 @@ def security_cve_osv_kev(query: str, ecosystem: str | None = None, limit: int = 
                 md_lines.append(f"- {vid}{kev_badge} ({', '.join(aliases)}): {summ} — {url}")
             stage = "osv_dev"
         else:
-            params = {"cveId": q.upper()} if q.upper().startswith("CVE-") else {"keywordSearch": q, "resultsPerPage": limit}
-            r = httpx.get("https://services.nvd.nist.gov/rest/json/cves/2.0", params=params, timeout=20.0)
+            nvd_url = "https://services.nvd.nist.gov/rest/json/cves/2.0"
+            params: dict[str, Any] = {"cveId": q.upper()} if q.upper().startswith("CVE-") else {"keywordSearch": q, "resultsPerPage": limit}
+            r = httpx.get(nvd_url, params=params, timeout=20.0)
             r.raise_for_status()
-            vulns = (r.json().get("vulnerabilities") or [])[:limit]
-            md_lines = [f"# NVD CVEs: {q} ({len(vulns)} shown)", ""]
+            raw = r.json()
+            vulns = (raw.get("vulnerabilities") or [])[:limit]
+            total = raw.get("totalResults")
+            order = "NVD default order (oldest first)"
+            if "keywordSearch" in params and isinstance(total, int) and total > len(vulns):
+                # NVD keyword results are oldest-first; one extra request fetches the newest page.
+                try:
+                    r2 = httpx.get(nvd_url, params={**params, "startIndex": max(0, total - limit)}, timeout=20.0)
+                    r2.raise_for_status()
+                    vulns = list(reversed((r2.json().get("vulnerabilities") or [])[-limit:]))
+                    order = "newest first (last NVD page, reversed)"
+                except Exception as exc:
+                    order = f"NVD default order (oldest first; newest page unavailable: {exc})"
+            extra = {"total_results": total, "order": order}
+            md_lines = [f"# NVD CVEs: {q} ({len(vulns)} of {total if total is not None else 'unknown'} shown, {order})", ""]
             for row in vulns:
                 c = row.get("cve") or {}
                 cid = c.get("id", "")
@@ -1017,7 +1034,7 @@ def security_cve_osv_kev(query: str, ecosystem: str | None = None, limit: int = 
                 en = next((d.get("value") for d in descs if d.get("lang") == "en"), "")
                 summ = sanitize_text(en[:260])[0]
                 url = f"https://nvd.nist.gov/vuln/detail/{cid}"
-                rec = {"id": cid, "published": (c.get("published") or "")[:10], "in_cisa_kev": kev_hit is not None, "summary": summ, "url": url}
+                rec = {"id": cid, "published": (c.get("published") or "")[:10], "in_cisa_kev": kev_flag(kev_hit), "summary": summ, "url": url}
                 if kev_hit:
                     rec["kev_date_added"] = kev_hit.get("dateAdded")
                     rec["kev_due_date"] = kev_hit.get("dueDate")
@@ -1027,17 +1044,18 @@ def security_cve_osv_kev(query: str, ecosystem: str | None = None, limit: int = 
                 kev_badge = " [CISA KEV]" if kev_hit else ""
                 md_lines.append(f"- {cid}{kev_badge} ({(c.get('published') or '')[:10]}): {summ} — {url}")
             stage = "nvd_cve"
+        if not kev_known:
+            md_lines.insert(1, "CISA KEV status unknown (catalog unavailable); in_cisa_kev is null, not false.")
         md = "\n".join(md_lines)
         return Envelope(
             ok=True,
             source="security.cve_osv_kev",
             fetched_at=now,
-            content_hash=sha256_text(md),
-            tokens_est=estimate_tokens(md),
             latency_ms=int((time.monotonic() - t0) * 1000),
             stage=stage,
             citations=citations,
-            data={"query": q, "ecosystem": ecosystem, "kev_only": kev_only, "kev_catalog_size": len(kev_map), "count": len(items), "items": items},
+            data={"query": q, "ecosystem": ecosystem, "kev_only": kev_only, "kev_status": "ok" if kev_known else "unavailable",
+                  "kev_catalog_size": len(kev_map) if kev_known else None, "count": len(items), **extra, "items": items},
             markdown=md,
         ).finalize()
     except Exception as exc:

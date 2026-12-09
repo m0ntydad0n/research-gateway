@@ -8,7 +8,7 @@
 4. Read existing local work only in its authorized scope. Recall requires explicit project mappings in `RGW_RECALL_POLICY`; never infer that an unmapped folder is safe to mix with another client.
 5. Run `rgw-init topic-slug --topic "Decision question" --out-dir research-run --streams 2`. Inspect the codebase before external search. Assign at most three focused lanes, separate ledgers, and one parent synthesis owner.
 6. Prefer official docs and direct sources, then check counter-evidence and implementation problems. Use `rgw read URL --ledger PATH --format json`, `rgw call web.docs_scan -P url=URL -P query=TOPIC`, and `rgw call github.issues_prs -P repo=OWNER/REPO -P query=TOPIC` as appropriate. `trusted_only=true` filters author association, not truth or safety.
-7. Attach exact short quotes to saved artifacts with `rgw-citations --ledger PATH quote ID --text TEXT --from ARTIFACT`. Write a token-cited synthesis and a completed build contract. Run the generated `finalize.sh`. Deliver the files and explain what is verified, inferred, missing, or only proposed.
+7. Attach exact short quotes with `rgw-citations --ledger PATH quote ID --text TEXT`. For a page read with `rgw read --ledger`, omit `--from`: the quote is checked against that source's own saved capture, and a different file is refused. For an `rgw call` result, pass `--from` with the saved call output. `verify --evidence` rejects sources known only from a search or listing snippet, and quotes not found in the source's read capture. Write a token-cited synthesis and a completed build contract. Run the generated `finalize.sh`. Deliver the files and explain what is verified, inferred, missing, or only proposed.
 
 ## Contracts
 

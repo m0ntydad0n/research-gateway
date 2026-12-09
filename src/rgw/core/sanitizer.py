@@ -12,15 +12,22 @@ from bs4 import BeautifulSoup, Comment, Tag
 
 INVISIBLE_UNICODE_RE = re.compile(
     "["
-    "\u200b-\u200f"  # zero-width space/joiners/marks
+    "\u200b"        # zero-width space (ZWNJ/ZWJ U+200C/D are handled by JOINER_RE)
+    "\u200e\u200f"  # LRM / RLM
     "\u202a-\u202e"  # bidi embedding/override
     "\u2060-\u2069"  # word joiner & bidi isolates
     "\ufeff"         # BOM / ZWNBSP
     "\u00ad"         # soft hyphen
     "\u034f"         # combining grapheme joiner
     "\u180e"         # mongolian vowel separator
+    "\U000e0000-\U000e007f"  # Unicode TAG block ("ASCII smuggling")
+    "\U000e0100-\U000e01ef"  # variation selectors supplement
     "]"
 )
+
+# ZWNJ/ZWJ are required orthography inside Persian/Urdu/Indic words: keep them only
+# between two word characters, strip every other occurrence.
+JOINER_RE = re.compile(r"(?<!\w)[\u200c\u200d]|[\u200c\u200d](?!\w)")
 
 CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
@@ -53,7 +60,8 @@ def strip_invisible_unicode(text: str) -> tuple[str, int]:
         return "", 0
     cleaned, n1 = INVISIBLE_UNICODE_RE.subn("", text)
     cleaned, n2 = CONTROL_CHARS_RE.subn("", cleaned)
-    return cleaned, n1 + n2
+    cleaned, n3 = JOINER_RE.subn("", cleaned)
+    return cleaned, n1 + n2 + n3
 
 
 def _is_hidden_tag(tag: Tag) -> bool:

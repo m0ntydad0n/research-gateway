@@ -14,7 +14,7 @@ from typing import Any
 import httpx
 from bs4 import BeautifulSoup
 
-from rgw.core.models import Citation, Envelope, estimate_tokens, sha256_text, utc_now_iso
+from rgw.core.models import Citation, Envelope, utc_now_iso
 from rgw.core.sanitizer import sanitize_text
 from rgw.core.ssrf import ResponseTooLargeError, SSRFBlockedError, safe_fetch
 
@@ -166,8 +166,6 @@ def web_feed_read(url: str, limit: int = 15, discover: bool = True) -> Envelope:
             ok=True,
             source="web.feed_read",
             fetched_at=now,
-            content_hash=sha256_text(md),
-            tokens_est=estimate_tokens(md),
             latency_ms=int((time.monotonic() - t0) * 1000),
             stage=f"feed_{feed_type}",
             citations=citations,
@@ -269,8 +267,6 @@ def ai_huggingface(
             ok=True,
             source="ai.huggingface",
             fetched_at=now,
-            content_hash=sha256_text(md),
-            tokens_est=estimate_tokens(md),
             latency_ms=int((time.monotonic() - t0) * 1000),
             stage=f"huggingface_{k}",
             citations=citations,

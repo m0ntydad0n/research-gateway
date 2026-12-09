@@ -19,7 +19,7 @@ from typing import Any
 
 import httpx
 
-from rgw.core.models import Citation, Envelope, estimate_tokens, sha256_text, utc_now_iso
+from rgw.core.models import Citation, Envelope, utc_now_iso
 from rgw.core.sanitizer import sanitize_text
 
 UA = {"User-Agent": "Mozilla/5.0 (compatible; rgw-research/0.1)"}
@@ -54,8 +54,6 @@ def web_wayback_cdx(url: str, limit: int = 15, from_year: str | None = None) -> 
             ok=True,
             source="web.wayback_cdx",
             fetched_at=now,
-            content_hash=sha256_text(md),
-            tokens_est=estimate_tokens(md),
             latency_ms=int((time.monotonic() - t0) * 1000),
             stage="wayback_cdx",
             citations=citations,
@@ -93,24 +91,29 @@ def news_gdelt(query: str, limit: int = 10, timespan: str = "30d") -> Envelope:
                 ok=True,
                 source="news.gdelt",
                 fetched_at=now,
-                content_hash=sha256_text(md),
-                tokens_est=estimate_tokens(md),
                 latency_ms=int((time.monotonic() - t0) * 1000),
                 stage="gdelt_doc",
                 citations=citations,
                 data={"query": query, "count": len(items), "items": items},
                 markdown=md,
             ).finalize()
-    except Exception:
-        pass
+        gdelt_error = f"HTTP {r.status_code}"
+    except Exception as exc:
+        gdelt_error = str(exc)[:200]
 
-    # Seamless fallback: Google News RSS (fast, zero-key, no 429)
+    # Fallback: Google News RSS (fast, zero-key, no 429). It only understands `when:` in
+    # hours/days, so any other timespan is reported as NOT applied rather than silently dropped.
+    m = re.fullmatch(r"(\d+)\s*(h|hours?|d|days?)", (timespan or "").strip().lower())
+    when = f"{m.group(1)}{m.group(2)[0]}" if m else None
+    rss_q = f"{query} when:{when}" if when else query
+    window = f"last {when}" if when else f"timespan {timespan!r} NOT applied — any date"
     try:
-        rss_url = f"https://news.google.com/rss/search?q={urllib.parse.quote(query)}&hl=en-US&gl=US&ceid=US:en"
+        rss_url = f"https://news.google.com/rss/search?q={urllib.parse.quote(rss_q)}&hl=en-US&gl=US&ceid=US:en"
         r2 = httpx.get(rss_url, headers={"User-Agent": "Mozilla/5.0"}, timeout=12.0, follow_redirects=True)
         r2.raise_for_status()
         root = ET.fromstring(r2.text)
-        items, citations, md_lines = [], [], [f"# News Search (Google News RSS): {query}", ""]
+        items, citations, md_lines = [], [], [
+            f"# News Search (Google News RSS fallback, GDELT unavailable: {gdelt_error}; {window}): {query}", ""]
         for item in root.findall("./channel/item")[:limit]:
             title = sanitize_text(item.findtext("title", "") or "")[0]
             link = (item.findtext("link", "") or "").strip()
@@ -126,12 +129,11 @@ def news_gdelt(query: str, limit: int = 10, timespan: str = "30d") -> Envelope:
             ok=True,
             source="news.gdelt",
             fetched_at=now,
-            content_hash=sha256_text(md),
-            tokens_est=estimate_tokens(md),
             latency_ms=int((time.monotonic() - t0) * 1000),
             stage="google_news_rss",
             citations=citations,
-            data={"query": query, "count": len(items), "items": items},
+            data={"query": query, "count": len(items), "items": items, "timespan": timespan,
+                  "timespan_applied": bool(when), "fallback_reason": f"GDELT unavailable: {gdelt_error}"},
             markdown=md,
         ).finalize()
     except Exception as exc:
@@ -163,17 +165,18 @@ def social_youtube_transcript(video: str, lang: str = "en", max_chars: int = 200
             mm, ss = divmod(start, 60)
             segments.append({"start_s": start, "text": text})
             lines.append(f"[{mm:02d}:{ss:02d}] {text}")
-        md = "\n".join(lines)[:max_chars]
+        md = "\n".join(lines)
+        truncated = len(md) > max_chars
+        if truncated:
+            md = md[:max_chars] + f"\n\n[... truncated at {max_chars} chars; {len(segments)} segments total — raise max_chars for the rest]"
         return Envelope(
             ok=True,
             source="social.youtube_transcript",
             fetched_at=now,
-            content_hash=sha256_text(md),
-            tokens_est=estimate_tokens(md),
             latency_ms=int((time.monotonic() - t0) * 1000),
             stage="youtube_transcript_api",
             citations=[Citation(url=url, title=f"YouTube {vid}", fetched_at=now)],
-            data={"video_id": vid, "segments_count": len(segments), "url": url},
+            data={"video_id": vid, "segments_count": len(segments), "url": url, "truncated": truncated},
             markdown=md,
         ).finalize()
     except Exception as exc:
@@ -227,8 +230,6 @@ def social_reddit_public(query: str, subreddit: str | None = None, limit: int = 
             ok=True,
             source="social.reddit_public",
             fetched_at=now,
-            content_hash=sha256_text(md),
-            tokens_est=estimate_tokens(md),
             latency_ms=int((time.monotonic() - t0) * 1000),
             stage=stage,
             citations=citations,
@@ -248,6 +249,7 @@ def social_bluesky(query: str, limit: int = 10) -> Envelope:
     try:
         items, citations, md_lines = [], [], [f"# Bluesky: {q}", ""]
         stage = "bsky_search_posts"
+        fallback_reason: str | None = None
         # Direct handle/actor lookup if starts with @ or looks like a domain handle
         if q.startswith("@") or ("." in q and " " not in q):
             actor = q.lstrip("@")
@@ -262,6 +264,9 @@ def social_bluesky(query: str, limit: int = 10) -> Envelope:
             else:
                 # Public AppView requires auth for searchPosts; fall back to searchActors + top actor's public feed
                 stage = "bsky_actors_and_feed"
+                fallback_reason = (f"searchPosts HTTP {r.status_code}: post search unavailable without auth; "
+                                   "showing matching accounts and the top account's recent posts (not a post search)")
+                md_lines.insert(1, f"⚠ {fallback_reason}")
                 ra = httpx.get("https://public.api.bsky.app/xrpc/app.bsky.actor.searchActors", params={"q": q, "limit": min(5, limit)}, headers=hdrs, timeout=12.0)
                 ra.raise_for_status()
                 actors = ra.json().get("actors") or []
@@ -297,12 +302,10 @@ def social_bluesky(query: str, limit: int = 10) -> Envelope:
             ok=True,
             source="social.bluesky",
             fetched_at=now,
-            content_hash=sha256_text(md),
-            tokens_est=estimate_tokens(md),
             latency_ms=int((time.monotonic() - t0) * 1000),
             stage=stage,
             citations=citations,
-            data={"query": q, "count": len(items), "items": items},
+            data={"query": q, "count": len(items), "items": items, "fallback_reason": fallback_reason},
             markdown=md,
         ).finalize()
     except Exception as exc:
@@ -331,8 +334,6 @@ def crypto_defillama(query: str, limit: int = 10) -> Envelope:
             ok=True,
             source="crypto.defillama",
             fetched_at=now,
-            content_hash=sha256_text(md),
-            tokens_est=estimate_tokens(md),
             latency_ms=int((time.monotonic() - t0) * 1000),
             stage="defillama",
             citations=citations,
@@ -351,7 +352,8 @@ def prediction_polymarket(query: str, limit: int = 10) -> Envelope:
         r.raise_for_status()
         ql = query.strip().lower()
         mkts = [m for m in r.json() if not ql or ql in (m.get("question") or "").lower() or ql in (m.get("description") or "").lower()][:limit]
-        items, citations, md_lines = [], [], [f"# Polymarket Active Markets: {query or 'Top Volume'}", ""]
+        scope = "searched the top 100 open markets by 24h volume only — lower-volume markets are not covered"
+        items, citations, md_lines = [], [], [f"# Polymarket Active Markets: {query or 'Top Volume'}", f"Scope: {scope}.", ""]
         for m in mkts:
             q = sanitize_text(m.get("question") or "")[0]
             slug = m.get("slug") or ""
@@ -366,12 +368,10 @@ def prediction_polymarket(query: str, limit: int = 10) -> Envelope:
             ok=True,
             source="prediction.polymarket",
             fetched_at=now,
-            content_hash=sha256_text(md),
-            tokens_est=estimate_tokens(md),
             latency_ms=int((time.monotonic() - t0) * 1000),
             stage="polymarket_gamma",
             citations=citations,
-            data={"query": query, "count": len(items), "items": items},
+            data={"query": query, "count": len(items), "items": items, "scope": scope},
             markdown=md,
         ).finalize()
     except Exception as exc:

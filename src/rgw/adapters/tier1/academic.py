@@ -17,7 +17,8 @@ from typing import Any
 
 import httpx
 
-from rgw.core.models import Citation, Envelope, estimate_tokens, sha256_text, utc_now_iso
+from rgw.adapters.tier1.company_finance import _is_html_response
+from rgw.core.models import Citation, Envelope, utc_now_iso
 from rgw.core.sanitizer import sanitize_markdown, sanitize_text
 
 UA = {"User-Agent": "rgw-research/0.1 (https://example.org/rgw)"}
@@ -33,13 +34,15 @@ def research_openalex(query: str, limit: int = 8) -> Envelope:
     try:
         r = httpx.get(
             "https://api.openalex.org/works",
-            params={"search": query, "per-page": limit, "sort": "cited_by_count:desc"},
+            params={"search": query, "per-page": limit},  # default order = relevance (best match first)
             headers=UA,
             timeout=15.0,
         )
         r.raise_for_status()
-        works = (r.json().get("results") or [])[:limit]
-        items, citations, md_lines = [], [], [f"# OpenAlex Works: {query}", ""]
+        raw = r.json()
+        works = (raw.get("results") or [])[:limit]
+        total = (raw.get("meta") or {}).get("count")
+        items, citations, md_lines = [], [], [f"# OpenAlex Works: {query}", f"Showing {len(works)} of {total if total is not None else 'unknown'} works (OpenAlex relevance ranking).", ""]
         for w in works:
             title = sanitize_text(w.get("title") or "")[0]
             year = w.get("publication_year")
@@ -54,12 +57,10 @@ def research_openalex(query: str, limit: int = 8) -> Envelope:
             ok=True,
             source="research.openalex",
             fetched_at=now,
-            content_hash=sha256_text(md),
-            tokens_est=estimate_tokens(md),
             latency_ms=int((time.monotonic() - t0) * 1000),
             stage="openalex",
             citations=citations,
-            data={"query": query, "count": len(items), "items": items},
+            data={"query": query, "count": len(items), "total": total, "items": items},
             markdown=md,
         ).finalize()
     except Exception as exc:
@@ -83,9 +84,12 @@ def research_arxiv(query: str, limit: int = 8) -> Envelope:
         )
         r.raise_for_status()
         root = ET.fromstring(r.text)
-        ns = {"a": "http://www.w3.org/2005/Atom"}
-        items, citations, md_lines = [], [], [f"# arXiv Papers: {query}", ""]
-        for entry in root.findall("a:entry", ns)[:limit]:
+        ns = {"a": "http://www.w3.org/2005/Atom", "os": "http://a9.com/-/spec/opensearch/1.1/"}
+        entries = root.findall("a:entry", ns)[:limit]
+        total_txt = (root.findtext("os:totalResults", "", ns) or "").strip()
+        total = int(total_txt) if total_txt.isdigit() else None
+        items, citations, md_lines = [], [], [f"# arXiv Papers: {query}", f"Showing {len(entries)} of {total if total is not None else 'unknown'} results (arXiv relevance).", ""]
+        for entry in entries:
             title = sanitize_text(" ".join((entry.findtext("a:title", "", ns) or "").split()))[0]
             summary = sanitize_text(" ".join((entry.findtext("a:summary", "", ns) or "").split()))[0][:300]
             url = (entry.findtext("a:id", "", ns) or "").strip()
@@ -99,12 +103,10 @@ def research_arxiv(query: str, limit: int = 8) -> Envelope:
             ok=True,
             source="research.arxiv",
             fetched_at=now,
-            content_hash=sha256_text(md),
-            tokens_est=estimate_tokens(md),
             latency_ms=int((time.monotonic() - t0) * 1000),
             stage="arxiv_atom",
             citations=citations,
-            data={"query": query, "count": len(items), "items": items},
+            data={"query": query, "count": len(items), "total": total, "items": items},
             markdown=md,
         ).finalize()
     except Exception as exc:
@@ -115,9 +117,7 @@ def _parse_xml_strict(resp: httpx.Response, label: str) -> ET.Element:
     raw_bytes = resp.content
     if len(raw_bytes) > _ACADEMIC_XML_MAX_BYTES:
         raise ValueError(f"{label} XML exceeded {_ACADEMIC_XML_MAX_BYTES} byte safety cap")
-    ctype = (resp.headers.get("content-type") or "").lower()
-    head_txt = (resp.text or "").lstrip()[:250].lower()
-    if "html" in ctype or head_txt.startswith("<!doctype html") or head_txt.startswith("<html") or "[error]" in head_txt:
+    if _is_html_response(resp) or "[error]" in (resp.text or "").lstrip()[:250].lower():
         raise ValueError(f"{label} returned HTML or error text instead of XML (HTTP {resp.status_code})")
     if b"\x00" in raw_bytes or raw_bytes.startswith((b"\xff\xfe", b"\xfe\xff")):
         raise ValueError(f"{label} XML encoding rejected by XXE guard (ASCII-compatible XML required)")
@@ -241,8 +241,6 @@ def _research_pubmed_article(
             ok=True,
             source="research.pubmed",
             fetched_at=now,
-            content_hash=sha256_text(md),
-            tokens_est=estimate_tokens(md),
             latency_ms=int((time.monotonic() - t0) * 1000),
             stage="ncbi_pubmed_article",
             sanitizer_stats=stats,
@@ -391,8 +389,6 @@ def _research_pubmed_article(
         ok=True,
         source="research.pubmed",
         fetched_at=now,
-        content_hash=sha256_text(md),
-        tokens_est=estimate_tokens(md),
         latency_ms=int((time.monotonic() - t0) * 1000),
         stage="ncbi_pmc_fulltext",
         sanitizer_stats=stats,
@@ -443,8 +439,10 @@ def research_pubmed(
             timeout=timeout,
         )
         r1.raise_for_status()
-        ids = (r1.json().get("esearchresult") or {}).get("idlist") or []
-        items, citations, md_lines = [], [], [f"# PubMed Search: {q}", ""]
+        esr = r1.json().get("esearchresult") or {}
+        ids = esr.get("idlist") or []
+        total = int(esr["count"]) if str(esr.get("count") or "").isdigit() else None
+        items, citations, md_lines = [], [], [f"# PubMed Search: {q}", f"Showing {len(ids)} of {total if total is not None else 'unknown'} matching records.", ""]
         if ids:
             r2 = httpx.get(
                 "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi",
@@ -468,12 +466,10 @@ def research_pubmed(
             ok=True,
             source="research.pubmed",
             fetched_at=now,
-            content_hash=sha256_text(md),
-            tokens_est=estimate_tokens(md),
             latency_ms=int((time.monotonic() - t0) * 1000),
             stage="ncbi_eutils",
             citations=citations,
-            data={"query": q, "count": len(items), "items": items},
+            data={"query": q, "count": len(items), "total": total, "items": items},
             markdown=md,
         ).finalize()
     except Exception as exc:
@@ -491,8 +487,10 @@ def research_crossref(query: str, limit: int = 8) -> Envelope:
             timeout=15.0,
         )
         r.raise_for_status()
-        raw_items = ((r.json().get("message") or {}).get("items") or [])[:limit]
-        items, citations, md_lines = [], [], [f"# Crossref Works: {query}", ""]
+        msg = r.json().get("message") or {}
+        raw_items = (msg.get("items") or [])[:limit]
+        total = msg.get("total-results")
+        items, citations, md_lines = [], [], [f"# Crossref Works: {query}", f"Showing {len(raw_items)} of {total if total is not None else 'unknown'} works (Crossref relevance).", ""]
         for x in raw_items:
             tlist = x.get("title") or []
             title = sanitize_text(tlist[0] if tlist else "")[0]
@@ -532,12 +530,10 @@ def research_crossref(query: str, limit: int = 8) -> Envelope:
             ok=True,
             source="research.crossref",
             fetched_at=now,
-            content_hash=sha256_text(md),
-            tokens_est=estimate_tokens(md),
             latency_ms=int((time.monotonic() - t0) * 1000),
             stage="crossref",
             citations=citations,
-            data={"query": query, "count": len(items), "items": items},
+            data={"query": query, "count": len(items), "total": total, "items": items},
             markdown=md,
         ).finalize()
     except Exception as exc:
@@ -567,8 +563,6 @@ def research_wikipedia(topic: str) -> Envelope:
             ok=True,
             source="research.wikipedia",
             fetched_at=now,
-            content_hash=sha256_text(md),
-            tokens_est=estimate_tokens(md),
             latency_ms=int((time.monotonic() - t0) * 1000),
             stage="wikipedia_rest",
             citations=[Citation(url=url, title=title, fetched_at=now, snippet=extract[:220])],

@@ -12,6 +12,7 @@ Stdlib only; the output loads with sources.py --ledger OUT_LEDGER.
 """
 import json
 import sys
+from pathlib import Path
 if __package__:
     from .sources import normalize_url
 else:
@@ -28,7 +29,7 @@ def main(argv):
     out_ledger, out_map, pairs = argv[1], argv[2], [a.split("=", 1) for a in argv[3:]]
     parent, by_url, idmap, version = [], {}, {}, None
     for ns, path in pairs:
-        data = json.load(open(path))
+        data = json.loads(Path(path).read_text())
         version = version or data.get("version")
         for s in data["sources"]:
             key = norm(s["url"])
@@ -38,6 +39,11 @@ def main(argv):
                 by_url[key] = entry
             else:
                 entry = by_url[key]
+                # Any snippet-only sighting keeps the marker until some stream read the body.
+                if s.get("snippet_only") and not entry.get("retrieved_body"):
+                    entry["snippet_only"] = True
+                if s.get("retrieved_body"):
+                    entry.pop("snippet_only", None)
                 # Keep the first body capture; never mix artifact/hash from different captures.
                 if s.get("retrieved_body") and not entry.get("retrieved_body"):
                     entry["retrieved_body"] = True
@@ -48,8 +54,8 @@ def main(argv):
                 have = {q["text"] for q in by_url[key]["quotes"]}
                 by_url[key]["quotes"] += [q for q in s.get("quotes", []) if q["text"] not in have]
             idmap[f"{ns}{s['id']}"] = by_url[key]["id"]
-    json.dump({"version": version or 1, "sources": parent}, open(out_ledger, "w"), indent=1)
-    json.dump(idmap, open(out_map, "w"), indent=1)
+    Path(out_ledger).write_text(json.dumps({"version": version or 1, "sources": parent}, indent=1))
+    Path(out_map).write_text(json.dumps(idmap, indent=1))
     print(f"{len(idmap)} child refs -> {len(parent)} unique sources")
 
 

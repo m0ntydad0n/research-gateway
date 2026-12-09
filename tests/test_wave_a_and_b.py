@@ -242,7 +242,9 @@ def test_ledger_bridge_and_grounded_citations_roundtrip(tmp_path: pathlib.Path, 
 
     # 2. Gateway.read with ledger_path upgrades same ID to retrieved_body=True and persists artifact
     def fake_safe_fetch(url: str, **kwargs):
-        body = b"# Cloudflare Markdown\n\nEdge conversion reduces token usage by 80 percent on documentation pages."
+        body = (b"# Cloudflare Markdown\n\nEdge conversion reduces token usage by 80 percent on documentation pages.\n\n"
+                b"Markdown for Agents converts HTML to Markdown at the edge when a client sends Accept: text/markdown, "
+                b"so crawlers and agents receive compact text instead of full HTML.")
         return SafeHTTPResponse(url=url, status_code=200, headers={"content-type": "text/markdown"}, content=body, pinned_ip="93.184.216.34", redirects=[])
 
     monkeypatch.setattr("rgw.extract.pipeline.safe_fetch", fake_safe_fetch)
@@ -393,7 +395,9 @@ def test_init_research_run_and_finalize_end_to_end(tmp_path: pathlib.Path, monke
             url=url,
             status_code=200,
             headers={"content-type": "text/markdown"},
-            content=b"# Demo Spec\n\nSQLite WAL supports concurrent readers with single-writer serialization.",
+            content=(b"# Demo Spec\n\nSQLite WAL supports concurrent readers with single-writer serialization.\n\n"
+                     b"Checkpoints copy committed pages from the write-ahead log back into the main database file, "
+                     b"and readers keep a consistent snapshot while a writer appends."),
             pinned_ip="93.184.216.34",
             redirects=[],
         )

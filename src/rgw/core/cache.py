@@ -1,6 +1,7 @@
 """SQLite WAL response cache + raw artifact disk store."""
 from __future__ import annotations
 
+import contextlib
 import datetime
 import hashlib
 import json
@@ -34,7 +35,7 @@ class CacheStore:
         return conn
 
     def _init_db(self) -> None:
-        with self._connect() as conn:
+        with contextlib.closing(self._connect()) as conn:
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS cache_entries (
@@ -62,7 +63,7 @@ class CacheStore:
 
     def get(self, cache_key: str) -> dict[str, Any] | None:
         now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
-        with self._connect() as conn:
+        with contextlib.closing(self._connect()) as conn:
             row = conn.execute(
                 """
                 SELECT payload_json, artifact_path, fetched_at, expires_at, status
@@ -78,6 +79,7 @@ class CacheStore:
             return None
         data = json.loads(payload_json)
         data["cached"] = True
+        data["cost_usd"] = 0.0  # a hit spends nothing; totals and receipts must not re-count it
         data["latency_ms"] = 1
         data["fetched_at"] = fetched_at
         if artifact_path and not data.get("raw_artifact_path"):
@@ -101,7 +103,7 @@ class CacheStore:
         fetched_at = payload.get("fetched_at") or now.isoformat()
         expires_at = (now + datetime.timedelta(seconds=ttl_s)).isoformat()
         payload_json = json.dumps(payload, ensure_ascii=False)
-        with self._connect() as conn:
+        with contextlib.closing(self._connect()) as conn:
             conn.execute(
                 """
                 INSERT OR REPLACE INTO cache_entries
@@ -113,7 +115,7 @@ class CacheStore:
 
     def stats(self) -> dict[str, Any]:
         now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
-        with self._connect() as conn:
+        with contextlib.closing(self._connect()) as conn:
             total = conn.execute("SELECT COUNT(*) FROM cache_entries").fetchone()[0]
             active = conn.execute("SELECT COUNT(*) FROM cache_entries WHERE expires_at > ?", (now_iso,)).fetchone()[0]
             by_source = conn.execute(
@@ -124,11 +126,6 @@ class CacheStore:
 
     def purge_expired(self) -> int:
         now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
-        with self._connect() as conn:
+        with contextlib.closing(self._connect()) as conn:
             cur = conn.execute("DELETE FROM cache_entries WHERE expires_at <= ?", (now_iso,))
-            return cur.rowcount
-
-    def clear(self) -> int:
-        with self._connect() as conn:
-            cur = conn.execute("DELETE FROM cache_entries")
             return cur.rowcount

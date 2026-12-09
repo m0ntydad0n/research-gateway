@@ -162,7 +162,8 @@ class RgwWebSearchProvider(_WebSearchProvider):
         if not env.get("ok"):
             return {"success": False, "error": str(env.get("error") or "rgw search failed")}
 
-        items = (env.get("data") or {}).get("items") or []
+        data = env.get("data") or {}
+        items = data.get("items") or []
         web = []
         for idx, item in enumerate(items[:capped], 1):
             url = str(item.get("url") or "")
@@ -186,6 +187,8 @@ class RgwWebSearchProvider(_WebSearchProvider):
                 "cached": bool(env.get("cached")),
                 "cost_usd": float(env.get("cost_usd") or 0.0),
                 "latency_ms": int(env.get("latency_ms") or 0),
+                "degraded": bool(data.get("degraded")),
+                "unresponsive_engines": data.get("unresponsive_engines") or [],
             },
         }
 
@@ -201,6 +204,9 @@ class RgwWebSearchProvider(_WebSearchProvider):
         final_url = str(data.get("final_url") or url)
         title = str(data.get("title") or "")
         content = str(env.get("markdown") or "")
+        thin = bool(data.get("thin_or_empty_warning"))
+        if thin:
+            content = f"[rgw: thin/empty extraction ({data.get('body_chars')} body chars) — likely login wall, bot wall or app shell; not the page's content]\n\n{content}"
         return {
             "url": final_url,
             "title": title,
@@ -214,6 +220,10 @@ class RgwWebSearchProvider(_WebSearchProvider):
                 "cached": bool(env.get("cached")),
                 "content_trust": env.get("content_trust", "external_untrusted"),
                 "raw_artifact_path": env.get("raw_artifact_path"),
+                "fetched_at": env.get("fetched_at"),
+                "body_chars": data.get("body_chars"),
+                "thin_or_empty_warning": thin,
+                "truncated": bool(data.get("truncated")),
             },
         }
 

@@ -15,12 +15,18 @@ from typing import Any
 
 import httpx
 
-from rgw.core.models import Citation, Envelope, estimate_tokens, sha256_text, utc_now_iso
+from rgw.core.models import Citation, Envelope, utc_now_iso
 from rgw.core.sanitizer import redact_secrets, sanitize_text
 
 
 class PaymentRequiredError(RuntimeError):
     """Raised when an upstream search provider returns HTTP 402."""
+
+
+def failure_stage(exc: Exception, default: str | None = None) -> str | None:
+    """``connect_error`` when the connection never opened (never billed; the router releases the
+    reservation), else ``default``."""
+    return "connect_error" if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)) else default
 
 
 def load_env_key(name: str) -> str | None:
@@ -95,7 +101,7 @@ def search_exa(
             source="search.exa",
             tier="tier2_paid",
             latency_ms=int((time.monotonic() - t0) * 1000),
-            stage=f"exa_{search_type}",
+            stage=failure_stage(exc, f"exa_{search_type}"),
             error=redact_secrets(str(exc), [key]),
         ).finalize()
 
@@ -120,9 +126,7 @@ def search_exa(
         source="search.exa",
         tier="tier2_paid",
         fetched_at=now,
-        content_hash=sha256_text(md),
         cost_usd=cost,
-        tokens_est=estimate_tokens(md),
         latency_ms=int((time.monotonic() - t0) * 1000),
         stage=f"exa_{search_type}",
         sanitizer_stats={"invisible_chars_removed": inv_total},
@@ -183,7 +187,7 @@ def search_brave(
             source="search.brave",
             tier="tier2_paid",
             latency_ms=int((time.monotonic() - t0) * 1000),
-            stage=f"brave_{v}",
+            stage=failure_stage(exc, f"brave_{v}"),
             error=redact_secrets(str(exc), [key]),
         ).finalize()
 
@@ -218,9 +222,7 @@ def search_brave(
         source="search.brave",
         tier="tier2_paid",
         fetched_at=now,
-        content_hash=sha256_text(md),
         cost_usd=0.005 if items else 0.0,
-        tokens_est=estimate_tokens(md),
         latency_ms=int((time.monotonic() - t0) * 1000),
         stage=f"brave_{v}",
         sanitizer_stats={"invisible_chars_removed": inv_total},
@@ -305,7 +307,7 @@ def search_serper(
             source="search.serper",
             tier="tier2_paid",
             latency_ms=int((time.monotonic() - t0) * 1000),
-            stage=f"serper_{v}",
+            stage=failure_stage(exc, f"serper_{v}"),
             error=redact_secrets(str(exc), [key]),
         ).finalize()
 
@@ -382,9 +384,7 @@ def search_serper(
         source="search.serper",
         tier="tier2_paid",
         fetched_at=now,
-        content_hash=sha256_text(md),
         cost_usd=unit_cost if items else 0.0,
-        tokens_est=estimate_tokens(md),
         latency_ms=int((time.monotonic() - t0) * 1000),
         stage="serper_google" if v == "search" else f"serper_{v}",
         sanitizer_stats={"invisible_chars_removed": inv_total},

@@ -96,7 +96,7 @@ def main(argv: list[str] | None = None) -> int:
 
     # 3. RESEARCH-PROMPT.md
     stream_blocks = "\n".join(
-        f"### Stream {ns}\n- Ledger: `streams/{ns}/ledger.json`\n- Scope: <assign concrete lane + primary sources>\n- Quote rule: attach verbatim quotes via `rgw-citations --ledger streams/{ns}/ledger.json quote <id> --text ... --from <artifact_path>`\n"
+        f"### Stream {ns}\n- Ledger: `streams/{ns}/ledger.json`\n- Scope: <assign concrete lane + primary sources>\n- Quote rule: attach verbatim quotes via `rgw-citations --ledger streams/{ns}/ledger.json quote <id> --text ...` (checked against the source's saved capture; add `--from <saved output>` only for `rgw call` results)\n"
         for ns in streams
     )
     _write_if_missing(

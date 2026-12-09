@@ -13,7 +13,7 @@ from urllib.parse import urlencode
 import httpx
 
 from rgw.adapters.search_providers import load_env_key
-from rgw.core.models import Citation, Envelope, estimate_tokens, sha256_text, utc_now_iso
+from rgw.core.models import Citation, Envelope, utc_now_iso
 from rgw.core.sanitizer import sanitize_text
 
 
@@ -37,6 +37,7 @@ def _fetch_searxng_via_ssh(ssh_host: str, params: dict[str, str], timeout: float
         "print(urllib.request.urlopen(u, timeout=15).read().decode('utf-8','replace'))\n"
     )
     proc = subprocess.run(
+        # BatchMode: never block on a host-key/password prompt; "--": host can't be read as an option.
         ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "--", ssh_host, "python3 -"],
         input=remote_py,
         text=True,
@@ -115,6 +116,14 @@ def search_searxng(
         citations.append(Citation(url=url, title=title, fetched_at=now, snippet=snippet[:200]))
         md_lines.append(f"{idx}. {title}\n   URL: {url}\n   {snippet[:240]}")
 
+    if degraded or not items:
+        down = "; ".join(
+            f"{u[0]}: {u[1]}" if isinstance(u, (list, tuple)) and len(u) > 1 else str(u) for u in unresponsive
+        )
+        label = f"degraded: only {', '.join(engines_seen) or 'no engine'} answered" if degraded else "no results"
+        md_lines.insert(1, f"⚠ {label}" + (f"; unresponsive: {down}" if down else "")
+                        + " — results may be off-topic or incomplete; retry later or use another provider.")
+
     md = "\n".join(md_lines)
     return Envelope(
         ok=True,
@@ -122,9 +131,7 @@ def search_searxng(
         tier="tier1_free",
         fetched_at=now,
         cached=False,
-        content_hash=sha256_text(md),
         cost_usd=0.0,
-        tokens_est=estimate_tokens(md),
         latency_ms=int((time.monotonic() - t0) * 1000),
         stage=stage,
         sanitizer_stats={"invisible_chars_removed": inv_total},

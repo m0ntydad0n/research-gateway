@@ -3,9 +3,14 @@
 Caps (daily and per-run) are host-side configuration only — never raised by
 LLM tool arguments. Reservations execute inside BEGIN IMMEDIATE transactions
 so concurrent subagents cannot overshoot caps.
+
+Run-cap scope is the run_id: one per CLI process (unless RGW_RUN_ID or --run-id is set), per
+daemon request when the client passes run_id (else the daemon's lifetime), and the whole server
+lifetime for the MCP server (its run cap is cumulative until restart; the run sum has no day filter).
 """
 from __future__ import annotations
 
+import contextlib
 import datetime
 import os
 import pathlib
@@ -53,6 +58,7 @@ class SpendLedger:
         self._init_db()
 
     def _connect(self) -> sqlite3.Connection:
+        """Autocommit connection; callers close it (``with closing(...)`` or ``finally``)."""
         conn = sqlite3.connect(str(self.db_path), timeout=15.0, isolation_level=None)
         conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA busy_timeout=10000;")
@@ -60,7 +66,7 @@ class SpendLedger:
         return conn
 
     def _init_db(self) -> None:
-        with self._connect() as conn:
+        with contextlib.closing(self._connect()) as conn:
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS spend_ledger (
@@ -92,7 +98,7 @@ class SpendLedger:
             )
 
     def is_circuit_open(self, provider: str) -> tuple[bool, str]:
-        with self._connect() as conn:
+        with contextlib.closing(self._connect()) as conn:
             row = conn.execute(
                 "SELECT state, tripped_reason FROM provider_circuit WHERE provider = ?",
                 (provider,),
@@ -103,7 +109,7 @@ class SpendLedger:
 
     def trip_circuit(self, provider: str, reason: str) -> None:
         now = datetime.datetime.now(datetime.timezone.utc).isoformat()
-        with self._connect() as conn:
+        with contextlib.closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 conn.execute(
@@ -119,7 +125,7 @@ class SpendLedger:
                 raise
 
     def reset_circuit(self, provider: str) -> None:
-        with self._connect() as conn:
+        with contextlib.closing(self._connect()) as conn:
             conn.execute("DELETE FROM provider_circuit WHERE provider = ?", (provider,))
 
     def reserve(
@@ -212,7 +218,7 @@ class SpendLedger:
     ) -> None:
         settled_micros = 0 if release else usd_to_micros(actual_usd)
         status = "RELEASED" if release else "SETTLED"
-        with self._connect() as conn:
+        with contextlib.closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 conn.execute(
@@ -225,33 +231,35 @@ class SpendLedger:
                 raise
 
     def summary(self, run_id: str | None = None) -> dict[str, Any]:
+        """Spend report. ``*_spent_usd`` is what counts against the cap: settled spend plus
+        unsettled reservations (failed paid calls that may have been billed stay reserved,
+        fail-closed). ``*_settled_usd`` / ``*_reserved_unsettled_usd`` split the two."""
         day_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
-        with self._connect() as conn:
-            day_micros = conn.execute(
-                """
-                SELECT COALESCE(SUM(CASE WHEN status='RESERVED' THEN reserved_micros ELSE settled_micros END), 0)
-                FROM spend_ledger WHERE day_utc = ? AND status IN ('RESERVED', 'SETTLED')
-                """,
-                (day_utc,),
-            ).fetchone()[0]
+        split_sql = """
+            SELECT COALESCE(SUM(CASE WHEN status='SETTLED' THEN settled_micros ELSE 0 END), 0),
+                   COALESCE(SUM(CASE WHEN status='RESERVED' THEN reserved_micros ELSE 0 END), 0)
+            FROM spend_ledger WHERE {col} = ?
+        """
+        with contextlib.closing(self._connect()) as conn:
+            day_settled, day_reserved = conn.execute(split_sql.format(col="day_utc"), (day_utc,)).fetchone()
             total_calls = conn.execute("SELECT COUNT(*) FROM spend_ledger WHERE day_utc = ?", (day_utc,)).fetchone()[0]
             circuits = conn.execute("SELECT provider, state, tripped_reason, tripped_at FROM provider_circuit").fetchall()
-            run_micros = 0
+            run_settled = run_reserved = 0
             if run_id:
-                run_micros = conn.execute(
-                    """
-                    SELECT COALESCE(SUM(CASE WHEN status='RESERVED' THEN reserved_micros ELSE settled_micros END), 0)
-                    FROM spend_ledger WHERE run_id = ? AND status IN ('RESERVED', 'SETTLED')
-                    """,
-                    (run_id,),
-                ).fetchone()[0]
+                run_settled, run_reserved = conn.execute(split_sql.format(col="run_id"), (run_id,)).fetchone()
+        day_micros = day_settled + day_reserved
+        run_usd = (lambda micros: micros_to_usd(micros) if run_id else None)
         return {
             "day_utc": day_utc,
             "daily_spent_usd": micros_to_usd(day_micros),
+            "daily_settled_usd": micros_to_usd(day_settled),
+            "daily_reserved_unsettled_usd": micros_to_usd(day_reserved),
             "daily_cap_usd": micros_to_usd(self.daily_cap_micros),
             "daily_remaining_usd": micros_to_usd(max(0, self.daily_cap_micros - day_micros)),
             "run_cap_usd": micros_to_usd(self.run_cap_micros),
-            "run_spent_usd": micros_to_usd(run_micros) if run_id else None,
+            "run_spent_usd": run_usd(run_settled + run_reserved),
+            "run_settled_usd": run_usd(run_settled),
+            "run_reserved_unsettled_usd": run_usd(run_reserved),
             "calls_today": total_calls,
             "open_circuits": [{"provider": c[0], "reason": c[2], "at": c[3]} for c in circuits if c[1] == "OPEN"],
         }

@@ -11,8 +11,8 @@ from typing import Any
 
 import httpx
 
-from rgw.adapters.search_providers import PaymentRequiredError, load_env_key
-from rgw.core.models import Envelope, estimate_tokens, sha256_text, utc_now_iso
+from rgw.adapters.search_providers import PaymentRequiredError, failure_stage, load_env_key
+from rgw.core.models import Envelope, utc_now_iso
 from rgw.core.sanitizer import redact_secrets, sanitize_text
 
 BASE = "https://api.agentapigate.ai"
@@ -65,9 +65,7 @@ def agentapigate_call(
             source="agentapigate.call",
             tier="tier2_paid",
             fetched_at=now,
-            content_hash=sha256_text(md),
             cost_usd=cost,
-            tokens_est=estimate_tokens(md),
             latency_ms=int((time.monotonic() - t0) * 1000),
             stage=f"aag:{path}",
             sanitizer_stats={"invisible_chars_removed": inv},
@@ -77,4 +75,4 @@ def agentapigate_call(
     except PaymentRequiredError:
         raise
     except Exception as exc:
-        return Envelope(ok=False, source="agentapigate.call", tier="tier2_paid", latency_ms=int((time.monotonic() - t0) * 1000), error=redact_secrets(str(exc), [key])).finalize()
+        return Envelope(ok=False, source="agentapigate.call", tier="tier2_paid", latency_ms=int((time.monotonic() - t0) * 1000), stage=failure_stage(exc), error=redact_secrets(str(exc), [key])).finalize()

@@ -70,10 +70,10 @@ rgw-init storage-choice --topic "Which storage approach fits this application?" 
 rgw read https://www.sqlite.org/wal.html --ledger storage-research/streams/A/ledger.json --format json
 ```
 
-Use the returned source ID and saved artifact to attach a short supporting quote:
+Use the returned source ID to attach a short supporting quote. It is checked against the page that source read:
 
 ```sh
-rgw-citations --ledger storage-research/streams/A/ledger.json quote 1 --text "EXACT WORDING FROM THE CAPTURE" --from /absolute/path/to/capture.md
+rgw-citations --ledger storage-research/streams/A/ledger.json quote 1 --text "EXACT WORDING FROM THE CAPTURE"
 ```
 
 Write findings in `SYNTHESIS.tokens.md` using citations such as `{A1}`. Complete `PLAN.md`: verified facts, evidence gaps, tradeoffs, tests, cost, and rollback. Then:

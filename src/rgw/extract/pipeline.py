@@ -8,8 +8,6 @@ Stages:
 """
 from __future__ import annotations
 
-import io
-import os
 import pathlib
 import tempfile
 import time
@@ -20,9 +18,9 @@ import trafilatura
 from bs4 import BeautifulSoup
 from curl_cffi import CurlOpt, requests as cffi_requests
 
-from rgw.adapters.search_providers import PaymentRequiredError, load_env_key
+from rgw.adapters.search_providers import PaymentRequiredError, failure_stage, load_env_key
 from rgw.core.cache import CacheStore
-from rgw.core.models import Citation, Envelope, estimate_tokens, sha256_text, utc_now_iso
+from rgw.core.models import Citation, Envelope, sha256_text, utc_now_iso
 from rgw.core.sanitizer import redact_secrets, sanitize_html, sanitize_markdown, sanitize_text
 from rgw.core.ssrf import (DEFAULT_MAX_BYTES, MAX_REDIRECTS, SSRFBlockedError, ResponseTooLargeError,
                            resolve_and_validate, safe_fetch, validate_url_syntax)
@@ -148,10 +146,7 @@ def _curl_cffi_safe_fetch(url: str, timeout: float = 20.0, max_bytes: int = DEFA
                 raise SSRFBlockedError(f"Exceeded max redirects ({MAX_REDIRECTS})")
             current = urljoin(current, hdrs["location"])
             continue
-        body = bytes(body_buffer)
-        if len(body) > max_bytes:
-            raise ValueError(f"Response exceeded max_bytes ({max_bytes})")
-        return current, resp.status_code, hdrs, body
+        return current, resp.status_code, hdrs, bytes(body_buffer)
     raise SSRFBlockedError(f"Exceeded max redirects ({MAX_REDIRECTS})")
 
 
@@ -234,14 +229,13 @@ def extract_url(
     extra_meta: dict[str, str] = {}
 
     try:
-        stage1_error: Exception | None = None
         resp = None
         try:
             resp = safe_fetch(url, headers={"Accept": STAGE1_ACCEPT_HEADER}, timeout=timeout)
         except (SSRFBlockedError, ResponseTooLargeError):
             raise
-        except Exception as exc1:
-            stage1_error = exc1
+        except Exception:
+            pass  # Stage 1 transport/TLS failure: escalate to Stage 2 below
 
         if resp is not None:
             final_url = resp.url
@@ -267,7 +261,6 @@ def extract_url(
         else:
             # Escalate to Stage 2: Chrome TLS impersonation (handles 403/429/WAF AND Stage 1 SSL/TLS quirks)
             stage = "curl_cffi_chrome"
-            _ = stage1_error
             final_url, st2, hdrs2, body2 = _curl_cffi_safe_fetch(url, timeout=timeout)
             ct2 = hdrs2.get("content-type", "")
             if st2 == 200 and _is_document(final_url, ct2):
@@ -315,7 +308,7 @@ def extract_url(
                     source="web.read",
                     tier=tier,
                     latency_ms=int((time.monotonic() - t0) * 1000),
-                    stage=stage,
+                    stage=failure_stage(fc_exc, stage),
                     error=redact_secrets(f"Extraction failed: {exc}; Firecrawl fallback failed: {fc_exc}", [fc_key]),
                 ).finalize()
         else:
@@ -344,6 +337,7 @@ def extract_url(
     thin_warning = body_chars < 200
     data_payload: dict[str, object] = {
         "url": final_url,
+        "requested_url": url,
         "final_url": final_url,
         "title": title,
         "chars": len(full_md),
@@ -359,9 +353,8 @@ def extract_url(
         tier=tier,
         fetched_at=utc_now_iso(),
         cached=False,
-        content_hash=sha256_text(full_md),
+        content_hash=sha256_text(full_md),  # hash of the full text (= artifact), not the returned view
         cost_usd=cost_usd,
-        tokens_est=estimate_tokens(returned_md),
         latency_ms=int((time.monotonic() - t0) * 1000),
         stage=stage,
         raw_artifact_path=artifact_path,

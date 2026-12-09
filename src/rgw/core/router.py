@@ -97,8 +97,13 @@ DEFAULT_COMPACT_MAX_CHARS = 5_400  # ~1,350-1,420 tokens incl. footer (<1,500 to
 
 
 def _is_preflight_unbilled_error(env: Envelope) -> bool:
-    """True only when a Tier-2 call failed locally before any billable upstream request was sent."""
-    if env.stage in ("param_error", "config_error"):
+    """True only when a Tier-2 call failed before any billable upstream request was received.
+
+    ``connect_error`` is set by paid adapters on httpx.ConnectError/ConnectTimeout: the TCP/TLS
+    connection never opened, so the provider cannot have billed it. Every other failure keeps its
+    reservation (fail-closed) because the provider may have billed it.
+    """
+    if env.stage in ("param_error", "config_error", "connect_error"):
         return True
     err = (env.error or "").lower()
     return "not configured" in err or err.startswith("unsupported ")
@@ -736,6 +741,13 @@ ADAPTER_HANDLERS: dict[str, Callable[..., Envelope]] = {
     "agentapigate.call": agentapigate_call,
 }
 
+RECIPE_HANDLERS: dict[str, Callable[..., Envelope]] = {
+    "company_dossier": recipe_company_dossier,
+    "topic_sweep": recipe_topic_sweep,
+    "read_urls": recipe_read_urls,
+    "academic_scan": recipe_academic_scan,
+}
+
 RECIPES: dict[str, dict[str, Any]] = {
     "company_dossier": {
         "summary": "Parallel company profile: GLEIF + GitHub + HN + GDELT + optional RDAP/DNS, SEC EDGAR, ATS jobs, Exa",
@@ -756,28 +768,74 @@ RECIPES: dict[str, dict[str, Any]] = {
 }
 
 
+class ParamError(ValueError):
+    """Caller-supplied parameters do not fit the handler signature (reported as stage=param_error)."""
+
+
+# Signature names that are wiring, not caller parameters; never advertised in error messages.
+_INTERNAL_PARAMS = {"gw", "allow_paid", "no_cache", "run_id", "api_key", "client"}
+_TRUE, _FALSE = {"true", "1", "yes", "on"}, {"false", "0", "no", "off"}
+
+
+def _param_error(source: str, exc: Exception, tier: str = "tier1_free") -> Envelope:
+    return Envelope(ok=False, source=source, tier=tier, stage="param_error", error=str(exc)).finalize()
+
+
+def _int_param(params: dict[str, Any], key: str, default: int) -> int:
+    try:
+        return int(params.get(key, default))
+    except (TypeError, ValueError):
+        raise ParamError(f"{key}={params.get(key)!r} is not an integer") from None
+
+
+def _with_requested_url(env: Envelope, url: str) -> Envelope:
+    """Record the URL the caller asked for, so the ledger binds a redirected body to the id the caller already holds."""
+    if not isinstance(env.data, dict) or env.data.get("requested_url"):
+        return env
+    return env.model_copy(update={"data": {**env.data, "requested_url": url}})
+
+
 def _coerce_kwargs(fn: Callable[..., Any], params: dict[str, Any]) -> dict[str, Any]:
+    """Reject unknown names and coerce CLI/querystring strings to the annotated scalar type.
+
+    Raises ParamError for an unknown name (unless fn takes **kwargs) or for a string that cannot
+    be parsed as the parameter's only declared scalar type (int, float or bool).
+    """
     sig = inspect.signature(fn)
     has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
-    accepted = dict(params) if has_varkw else {k: v for k, v in params.items() if k in sig.parameters}
-    # Basic scalar coercion for CLI/querystring string values
+    unknown = [] if has_varkw else sorted(set(params) - set(sig.parameters))
+    if unknown:
+        accepted = [n for n, p in sig.parameters.items()
+                    if n not in _INTERNAL_PARAMS and p.kind not in (p.VAR_POSITIONAL, p.VAR_KEYWORD)]
+        raise ParamError(f"Unknown parameter(s): {', '.join(unknown)}. Accepted: {', '.join(accepted)}")
     coerced: dict[str, Any] = {}
-    for k, v in accepted.items():
+    for k, v in params.items():
         if isinstance(v, str) and k in sig.parameters:
-            ann = str(sig.parameters[k].annotation)
-            if "int" in ann and v.lstrip("-").isdigit():
-                coerced[k] = int(v)
-                continue
-            if "float" in ann:
+            ann = sig.parameters[k].annotation
+            ann = ann if isinstance(ann, str) else getattr(ann, "__name__", str(ann))
+            types = {t.strip() for t in ann.split("|")} - {"None"}
+            only = next(iter(types)) if len(types) == 1 else None
+            text = v.strip()
+            if "int" in types:
+                if text.lstrip("-").isdigit():
+                    coerced[k] = int(text)
+                    continue
+                if only == "int":
+                    raise ParamError(f"{k}={v!r} is not an integer")
+            if "float" in types:
                 try:
-                    coerced[k] = float(v)
+                    coerced[k] = float(text)
                     continue
                 except ValueError:
-                    pass
-            if "bool" in ann and v.lower() in ("true", "false", "1", "0", "yes", "no"):
-                coerced[k] = v.lower() in ("true", "1", "yes")
-                continue
-            if "list" in ann and "," in v:
+                    if only == "float":
+                        raise ParamError(f"{k}={v!r} is not a number") from None
+            if "bool" in types:
+                if text.lower() in _TRUE | _FALSE:
+                    coerced[k] = text.lower() in _TRUE
+                    continue
+                if only == "bool":
+                    raise ParamError(f"{k}={v!r} is not a boolean (true/false, yes/no, on/off, 1/0)")
+            if any(t.startswith("list") for t in types) and "," in v:
                 coerced[k] = [x.strip() for x in v.split(",") if x.strip()]
                 continue
         coerced[k] = v
@@ -850,9 +908,6 @@ class Gateway:
         candidates.append("searxng")
         return candidates
 
-    def _pick_auto_search_provider(self, allow_paid: bool) -> str:
-        return self._auto_search_candidates(allow_paid)[0]
-
     def _apply_compact_spill(self, env: Envelope, max_chars: int) -> Envelope:
         if env.markdown and len(env.markdown) > max_chars:
             artifact_path = self.cache.write_artifact(env.markdown, suffix=".md", prefix=env.source.replace(".", "_"))
@@ -878,6 +933,47 @@ class Gateway:
                 else:
                     new_data = {"value": env.data, "ledger_ids": assigned}
                 env = env.model_copy(update={"data": new_data})
+        return env
+
+    def _metered(
+        self,
+        *,
+        source: str,
+        provider: str,
+        tier: str,
+        estimate: float,
+        allow_paid: bool,
+        rid: str,
+        invoke: Callable[[], Envelope],
+        unbilled: Callable[[Envelope], bool] = _is_preflight_unbilled_error,
+    ) -> Envelope:
+        """Reserve -> invoke -> settle for one upstream call (the single money path).
+
+        Tier-2 calls reserve their estimate first; a refusal returns stage=budget_guard without
+        invoking. HTTP 402 trips the provider circuit and releases. Success settles the reported
+        cost (or releases when nothing was billed). A failure releases only when ``unbilled(env)``;
+        otherwise the reservation is kept so caps stay fail-closed.
+        """
+        res_id: int | None = None
+        if tier == "tier2_paid":
+            try:
+                res_id = self.ledger.reserve(run_id=rid, source=source, provider=provider, tier=tier,
+                                             estimated_usd=estimate, allow_paid=allow_paid)
+            except (BudgetExceededError, ProviderCircuitOpenError) as exc:
+                return Envelope(ok=False, source=source, tier=tier, stage="budget_guard", error=str(exc)).finalize()
+        try:
+            env = invoke()
+        except PaymentRequiredError as exc:
+            self.ledger.trip_circuit(provider, str(exc))
+            if res_id is not None:
+                self.ledger.settle(res_id, actual_usd=0.0, http_status=402, release=True)
+            return Envelope(ok=False, source=source, tier=tier, stage="circuit_tripped_402", error=str(exc)).finalize()
+        if res_id is not None:
+            if env.ok:
+                paid = env.cost_usd > 0
+                self.ledger.settle(res_id, actual_usd=env.cost_usd if paid else 0.0, http_status=200, release=not paid)
+            elif unbilled(env):
+                self.ledger.settle(res_id, actual_usd=0.0, http_status=400, release=True)
         return env
 
     def search(
@@ -922,8 +1018,9 @@ class Gateway:
 
         is_auto = provider == "auto"
         candidates = self._auto_search_candidates(allow_paid) if is_auto else [provider.lower()]
-        rid = run_id or os.environ.get("RGW_RUN_ID", "").strip() or self.run_id
+        rid = run_id or self.run_id
         params = {"query": query, "limit": limit, "categories": categories, "time_range": time_range, **extra}
+        paid_search = {"exa": search_exa, "brave": search_brave, "serper": search_serper}
         last_error_env: Envelope | None = None
 
         for chosen in candidates:
@@ -932,75 +1029,45 @@ class Gateway:
             if not spec:
                 return Envelope(ok=False, source=source_id, error=f"Unknown search provider: {provider!r}").finalize()
 
+            kwargs: dict[str, Any]
+            try:
+                if chosen == "searxng":
+                    if extra:
+                        raise ParamError(f"Unknown parameter(s): {', '.join(sorted(extra))}. Accepted: query, limit, categories, time_range")
+                    fn, kwargs = search_searxng, {"limit": limit, "categories": categories, "time_range": time_range}
+                else:
+                    if time_range or categories != "general":
+                        # Paid providers take their own filters (e.g. brave freshness); never drop these silently.
+                        raise ParamError(f"search.{chosen} does not support time_range/categories; "
+                                         f"use its own filter parameters or provider=searxng")
+                    fn = paid_search[chosen]
+                    kwargs = {"limit": limit, **_coerce_kwargs(fn, extra)}
+            except ParamError as exc:
+                last_error_env = _param_error(source_id, exc, spec.tier)
+                if is_auto:
+                    continue
+                return last_error_env
+
             key = make_cache_key(source_id, params)
             if not no_cache and spec.default_ttl_s > 0:
                 hit = self.cache.get(key)
                 if hit:
                     return self._finalize_envelope(Envelope.model_validate(hit), ledger_path=ledger_path)
 
-            res_id: int | None = None
-            if spec.tier == "tier2_paid":
-                est_usd = spec.estimated_cost_usd
-                if chosen == "serper":
-                    sv = str(extra.get("vertical") or "search").strip().lower()
-                    est_usd = 0.003 if sv == "maps" else (0.002 if sv == "shopping" else 0.001)
-                elif chosen == "exa" and str(extra.get("search_type") or "lite").strip().lower() != "lite":
-                    est_usd = 0.007
-                try:
-                    res_id = self.ledger.reserve(
-                        run_id=rid,
-                        source=source_id,
-                        provider=spec.provider,
-                        tier=spec.tier,
-                        estimated_usd=est_usd,
-                        allow_paid=allow_paid,
-                    )
-                except (BudgetExceededError, ProviderCircuitOpenError) as exc:
-                    last_error_env = Envelope(ok=False, source=source_id, tier=spec.tier, stage="budget_guard", error=str(exc)).finalize()
-                    if is_auto:
-                        # Budget cap or open circuit: skip remaining paid providers on cap, fall back to free SearXNG.
-                        continue
-                    return last_error_env
-
-            try:
-                if chosen == "searxng":
-                    env = search_searxng(query, limit=limit, categories=categories, time_range=time_range)
-                elif chosen == "exa":
-                    ek = _coerce_kwargs(search_exa, extra)
-                    env = search_exa(query, limit=limit, **ek)
-                elif chosen == "brave":
-                    bk = _coerce_kwargs(search_brave, extra)
-                    env = search_brave(query, limit=limit, **bk)
-                elif chosen == "serper":
-                    sk = _coerce_kwargs(search_serper, extra)
-                    env = search_serper(query, limit=limit, **sk)
-                else:
-                    raise ValueError(f"Unsupported search provider: {chosen!r}")
-            except PaymentRequiredError as exc:
-                self.ledger.trip_circuit(spec.provider, str(exc))
-                if res_id is not None:
-                    self.ledger.settle(res_id, actual_usd=0.0, http_status=402, release=True)
-                last_error_env = Envelope(
-                    ok=False,
-                    source=source_id,
-                    tier=spec.tier,
-                    stage="circuit_tripped_402",
-                    error=str(exc),
-                ).finalize()
-                if is_auto:
-                    continue
-                return last_error_env
-
-            if res_id is not None:
-                if env.ok:
-                    paid = env.cost_usd > 0
-                    self.ledger.settle(res_id, actual_usd=env.cost_usd if paid else 0.0, http_status=200, release=not paid)
-                elif _is_preflight_unbilled_error(env):
-                    self.ledger.settle(res_id, actual_usd=0.0, http_status=400, release=True)
+            est_usd = spec.estimated_cost_usd
+            if chosen == "serper":
+                sv = str(extra.get("vertical") or "search").strip().lower()
+                est_usd = 0.003 if sv == "maps" else (0.002 if sv == "shopping" else 0.001)
+            elif chosen == "exa" and str(extra.get("search_type") or "lite").strip().lower() != "lite":
+                est_usd = 0.007
+            # Budget refusal, 402 or failure: auto mode falls through to the next candidate (finally SearXNG).
+            env = self._metered(source=source_id, provider=spec.provider, tier=spec.tier, estimate=est_usd,
+                                allow_paid=allow_paid, rid=rid, invoke=lambda: fn(query, **kwargs))
 
             if env.ok:
                 env = annotate_envelope_tiers(env)
-                ttl = spec.default_ttl_s
+                degraded = chosen == "searxng" and isinstance(env.data, dict) and env.data.get("degraded")
+                ttl = 60 if degraded else spec.default_ttl_s  # retry a degraded SearXNG soon
                 if ttl > 0:
                     self.cache.set(key, source_id, env.model_dump(), ttl_s=ttl, content_hash=env.content_hash)
                 return self._finalize_envelope(env, ledger_path=ledger_path)
@@ -1041,46 +1108,31 @@ class Gateway:
                 if lpath is not None and env_hit.ok and not env_hit.raw_artifact_path and env_hit.markdown:
                     art = self.cache.write_artifact(env_hit.markdown, suffix=".md", prefix="read")
                     env_hit = env_hit.model_copy(update={"raw_artifact_path": art})
-                return self._finalize_envelope(env_hit, ledger_path=lpath)
+                return self._finalize_envelope(_with_requested_url(env_hit, url), ledger_path=lpath)
 
-        rid = run_id or os.environ.get("RGW_RUN_ID", "").strip() or self.run_id
-        res_id = None
-        try:
-            if allow_paid:
-                res_id = self.ledger.reserve(
-                    run_id=rid,
-                    source="web.read",
-                    provider="firecrawl_cloud",
-                    tier="tier2_paid",
-                    estimated_usd=0.005,
-                    allow_paid=True,
-                )
-        except (BudgetExceededError, ProviderCircuitOpenError):
-            allow_paid = False
+        def extract(paid: bool) -> Envelope:
+            return extract_url(url, cache=self.cache, max_chars=max_chars, allow_paid_fallback=paid, force_artifact=lpath is not None)
 
-        try:
-            env = extract_url(url, cache=self.cache, max_chars=max_chars, allow_paid_fallback=allow_paid, force_artifact=lpath is not None)
-        except PaymentRequiredError as exc:
-            self.ledger.trip_circuit("firecrawl_cloud", str(exc))
-            if res_id is not None:
-                self.ledger.settle(res_id, actual_usd=0.0, http_status=402, release=True)
-            return Envelope(
-                ok=False,
-                source="web.read",
-                tier="tier2_paid",
-                stage="circuit_tripped_402",
-                error=str(exc),
-            ).finalize()
-
-        if res_id is not None:
-            if env.ok:
-                paid_used = env.tier == "tier2_paid"
-                self.ledger.settle(res_id, actual_usd=env.cost_usd if paid_used else 0.0, http_status=200, release=not paid_used)
-            elif env.tier != "tier2_paid" or _is_preflight_unbilled_error(env):
-                self.ledger.settle(res_id, actual_usd=0.0, http_status=400, release=True)
+        env: Envelope | None = None
+        if allow_paid:
+            env = self._metered(
+                source="web.read", provider="firecrawl_cloud", tier="tier2_paid", estimate=0.005,
+                allow_paid=True, rid=run_id or self.run_id, invoke=lambda: extract(True),
+                # A failure of the free ladder never reached Firecrawl, so nothing was billed.
+                unbilled=lambda e: e.tier != "tier2_paid" or _is_preflight_unbilled_error(e),
+            )
+            if env.stage == "budget_guard":
+                env = None  # cap reached or circuit open: degrade to the free ladder
+        if env is None:
+            env = extract(False)
 
         env = annotate_envelope_tiers(env)
-        ttl = SOURCES["web.read"].default_ttl_s if env.ok else (60 if env.stage == "ssrf_guard" else 0)
+        # Thin reads (JS shells) are not cached, so a retry with --allow-paid reaches the paid stage.
+        thin = isinstance(env.data, dict) and bool(env.data.get("thin_or_empty_warning"))
+        if env.ok:
+            ttl = 0 if thin else SOURCES["web.read"].default_ttl_s
+        else:
+            ttl = 60 if env.stage == "ssrf_guard" else 0
         if ttl > 0:
             self.cache.set(
                 key,
@@ -1091,7 +1143,7 @@ class Gateway:
                 artifact_path=env.raw_artifact_path,
                 content_hash=env.content_hash,
             )
-        return self._finalize_envelope(env, ledger_path=lpath)
+        return self._finalize_envelope(_with_requested_url(env, url), ledger_path=lpath)
 
     def _remote_operation(self, path: str, params: dict[str, Any], *, allow_paid: bool,
                           no_cache: bool, run_id: str | None, max_chars: int | None = None) -> Envelope:
@@ -1124,10 +1176,21 @@ class Gateway:
             return Envelope(ok=False, source=source_id, error=f"Unknown source: {source_id!r}").finalize()
 
         p = dict(params or {})
+        try:
+            if source_id == "web.read":
+                unknown = sorted(set(p) - {"url", "max_chars"})
+                if unknown:
+                    raise ParamError(f"Unknown parameter(s): {', '.join(unknown)}. Accepted: url, max_chars")
+                # -P max_chars wins; otherwise the call-level cap (--max-chars) applies.
+                read_chars = _int_param(p, "max_chars", max_chars)
+            elif source_id.startswith("search."):
+                limit = _int_param(p, "limit", 10)
+        except ParamError as exc:
+            return _param_error(source_id, exc, spec.tier)
         if source_id == "web.read":
             return self.read(
                 str(p.get("url", "")),
-                max_chars=int(p.get("max_chars", 24_000)),
+                max_chars=read_chars,
                 no_cache=no_cache,
                 allow_paid=allow_paid,
                 run_id=run_id,
@@ -1139,7 +1202,7 @@ class Gateway:
             return self.search(
                 str(p.get("query", "")),
                 provider=prov,
-                limit=int(p.get("limit", 10)),
+                limit=limit,
                 categories=str(p.get("categories", "general")),
                 time_range=p.get("time_range"),
                 no_cache=no_cache,
@@ -1157,6 +1220,10 @@ class Gateway:
         handler = ADAPTER_HANDLERS.get(source_id)
         if handler is None:
             return Envelope(ok=False, source=source_id, error=f"No handler wired for {source_id!r}").finalize()
+        try:
+            kwargs = _coerce_kwargs(handler, p)  # before cache and reservation: bad input never dispatches
+        except ParamError as exc:
+            return _param_error(source_id, exc, spec.tier)
 
         key = make_cache_key(source_id, {**p, "_max_chars": max_chars})
         if not no_cache and spec.default_ttl_s > 0:
@@ -1164,7 +1231,6 @@ class Gateway:
             if hit:
                 return self._finalize_envelope(Envelope.model_validate(hit), ledger_path=ledger_path)
 
-        rid = run_id or os.environ.get("RGW_RUN_ID", "").strip() or self.run_id
         estimate = spec.estimated_cost_usd
         if source_id == "agentapigate.call":
             try:
@@ -1172,46 +1238,16 @@ class Gateway:
                 if not math.isfinite(estimate) or estimate <= 0:
                     raise ValueError("max_cost_usd must be a finite positive number")
             except (ValueError, TypeError) as exc:
-                return Envelope(ok=False, source=source_id, stage="param_error", error=str(exc)).finalize()
-        res_id: int | None = None
-        if spec.tier == "tier2_paid":
+                return _param_error(source_id, exc)
+
+        def invoke() -> Envelope:
             try:
-                res_id = self.ledger.reserve(
-                    run_id=rid,
-                    source=source_id,
-                    provider=spec.provider,
-                    tier=spec.tier,
-                    estimated_usd=estimate,
-                    allow_paid=allow_paid,
-                )
-            except (BudgetExceededError, ProviderCircuitOpenError) as exc:
-                return Envelope(ok=False, source=source_id, tier=spec.tier, stage="budget_guard", error=str(exc)).finalize()
+                return handler(**kwargs)
+            except TypeError as exc:  # e.g. a missing required parameter; released as unbilled
+                return _param_error(source_id, exc, spec.tier)
 
-        try:
-            kwargs = _coerce_kwargs(handler, p)
-            env = handler(**kwargs)
-        except PaymentRequiredError as exc:
-            self.ledger.trip_circuit(spec.provider, str(exc))
-            if res_id is not None:
-                self.ledger.settle(res_id, actual_usd=0.0, http_status=402, release=True)
-            return Envelope(
-                ok=False,
-                source=source_id,
-                tier=spec.tier,
-                stage="circuit_tripped_402",
-                error=str(exc),
-            ).finalize()
-        except TypeError as exc:
-            if res_id is not None:
-                self.ledger.settle(res_id, actual_usd=0.0, http_status=400, release=True)
-            return Envelope(ok=False, source=source_id, tier=spec.tier, stage="param_error", error=str(exc)).finalize()
-
-        if res_id is not None:
-            if env.ok:
-                paid = env.cost_usd > 0
-                self.ledger.settle(res_id, actual_usd=env.cost_usd if paid else 0.0, http_status=200, release=not paid)
-            elif _is_preflight_unbilled_error(env):
-                self.ledger.settle(res_id, actual_usd=0.0, http_status=400, release=True)
+        env = self._metered(source=source_id, provider=spec.provider, tier=spec.tier, estimate=estimate,
+                            allow_paid=allow_paid, rid=run_id or self.run_id, invoke=invoke)
 
         env = self._apply_compact_spill(env, max_chars=max_chars)
         env = annotate_envelope_tiers(env)
@@ -1248,25 +1284,16 @@ class Gateway:
         for control in ("allow_paid", "no_cache", "gw"):
             p.pop(control, None)
         p["run_id"] = run_id or self.run_id
-        if name == "company_dossier":
-            kwargs = _coerce_kwargs(recipe_company_dossier, p)
-            env = recipe_company_dossier(self, allow_paid=allow_paid, no_cache=no_cache, **kwargs)
-            return self._finalize_envelope(env, ledger_path=ledger_path)
-        if name == "topic_sweep":
-            kwargs = _coerce_kwargs(recipe_topic_sweep, p)
-            env = recipe_topic_sweep(self, allow_paid=allow_paid, no_cache=no_cache, **kwargs)
-            return self._finalize_envelope(env, ledger_path=ledger_path)
-        if name == "read_urls":
-            if isinstance(p.get("urls"), str):
-                p["urls"] = [u.strip() for u in p["urls"].split(",") if u.strip()]
-            kwargs = _coerce_kwargs(recipe_read_urls, p)
-            env = recipe_read_urls(self, allow_paid=allow_paid, no_cache=no_cache, **kwargs)
-            return self._finalize_envelope(env, ledger_path=ledger_path)
-        if name == "academic_scan":
-            kwargs = _coerce_kwargs(recipe_academic_scan, p)
-            env = recipe_academic_scan(self, no_cache=no_cache, **kwargs)
-            return self._finalize_envelope(env, ledger_path=ledger_path)
-        return Envelope(ok=False, source=f"recipe.{name}", error=f"Unknown recipe: {recipe_name!r}").finalize()
+        if name == "read_urls" and isinstance(p.get("urls"), str):
+            p["urls"] = [u.strip() for u in p["urls"].split(",") if u.strip()]
+        fn = RECIPE_HANDLERS[name]
+        try:
+            kwargs = _coerce_kwargs(fn, p)
+        except ParamError as exc:
+            return _param_error(f"recipe.{name}", exc)
+        accepted = inspect.signature(fn).parameters  # academic_scan takes no allow_paid
+        kwargs.update({k: v for k, v in (("allow_paid", allow_paid), ("no_cache", no_cache)) if k in accepted})
+        return self._finalize_envelope(fn(self, **kwargs), ledger_path=ledger_path)
 
     def doctor(self) -> dict[str, Any]:
         searx_env = self.search("example", provider="searxng", limit=1, no_cache=True)

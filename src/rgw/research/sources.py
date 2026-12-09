@@ -11,27 +11,30 @@ Subcommands
   reset                            start a clean ledger
   add URL [URL ...]                register source(s), print their ids
   ingest FILE|-                    register every url found in JSON tool output
-  quote ID --text T --from FILE|-  attach verbatim supporting evidence to a source
+  quote ID --text T [--from FILE|-] attach verbatim supporting evidence to a source
   list                             show the ledger
   render                           render a Sources block
   verify DRAFT                     check a draft's citations against the ledger
 
 Fact-checking is evidence-backed citation: ``quote`` only accepts text that
-literally appears in the fetched page text you point it at, ``verify
---evidence`` requires every cited source to carry at least one such quote, and
-``render --style evidence`` prints the quotes under each source so the reader
-can check the chain themselves.  Claims from model knowledge are declared with
-an ``[unverified]`` marker rather than silently blended in.
+literally appears in the page that source id actually read (its recorded
+``artifact_path``; ``--from`` is then optional and must hash-match the
+recorded ``content_hash``), ``verify --evidence`` requires every cited source
+to carry at least one such quote and a read body, and ``render --style
+evidence`` prints the quotes under each source so the reader can check the
+chain themselves.  Claims from model knowledge are declared with an
+``[unverified]`` marker rather than silently blended in.
 
 Ledger path resolution (first wins):
   --ledger PATH
   $HERMES_CITATION_LEDGER
-  $HERMES_HOME/cache/citations/ledger.json
+  $RGW_STATE_DIR/citations/ledger.json  (default ~/.local/share/rgw/citations/ledger.json)
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -39,9 +42,6 @@ import sys
 import time
 from pathlib import Path
 from typing import Any, Iterable
-
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _hermes_home import get_hermes_home
 
 SCHEMA_VERSION = 1
 
@@ -165,6 +165,8 @@ def add_sources(
         data = load_ledger(path)
         sources = data["sources"]
         index = _by_url(sources)
+        # max+1, not len+1: ledgers with gaps (cited.ledger.json) must never reuse an id.
+        next_id = max((int(s.get("id", 0)) for s in sources), default=0) + 1
         out: list[dict[str, Any]] = []
         changed = False
         for raw in urls:
@@ -177,11 +179,12 @@ def add_sources(
                 out.append(existing)
                 continue
             entry = {
-                "id": len(sources) + 1,
+                "id": next_id,
                 "url": key,
                 "title": (title or "").strip(),
                 "accessed": accessed or time.strftime("%Y-%m-%d"),
             }
+            next_id += 1
             sources.append(entry)
             index[key] = entry
             out.append(entry)
@@ -237,45 +240,89 @@ def _normalize_ws(text: str) -> str:
 # markup, or the skill pushes the agent toward weaker evidence fragments.
 _MD_LINK_RE = re.compile(r"\[([^\]]*)\]\((?:[^()\s]|\([^()]*\))*\)")
 _MD_NOISE_RE = re.compile(r"[*_`~]|\\(?=[^\w\s])")
+# Typographic punctuation -> ASCII, so a quote typed with ' " - matches a page using ’ ” —.
+_TYPOGRAPHIC = str.maketrans({
+    "\u2018": "'", "\u2019": "'", "\u201a": "'", "\u201b": "'",
+    "\u201c": '"', "\u201d": '"', "\u201e": '"', "\u201f": '"',
+    "\u2012": "-", "\u2013": "-", "\u2014": "-", "\u2015": "-", "\u2212": "-",
+})
 
 
 def _match_key(text: str) -> str:
     """Canonicalize text for verbatim comparison.
 
-    Whitespace-, case-, and markdown-insensitive: inline links collapse to
-    their label, emphasis/code markers and backslash escapes are dropped.  The
-    stored quote keeps whatever the caller passed, so the rendered evidence
-    block shows clean prose rather than extractor artifacts.
+    Case-, markdown- and typographic-punctuation-insensitive, with ALL
+    whitespace removed (PDF extraction often glues words together; the
+    3-word minimum in ``attach_quote`` keeps false matches negligible).
+    Inline links collapse to their label, emphasis/code markers and backslash
+    escapes are dropped.  The stored quote keeps whatever the caller passed,
+    so the rendered evidence block shows clean prose rather than extractor
+    artifacts.
     """
     collapsed = _MD_LINK_RE.sub(r"\1", text or "")
-    return _normalize_ws(_MD_NOISE_RE.sub("", collapsed)).casefold()
+    return "".join(_MD_NOISE_RE.sub("", collapsed).translate(_TYPOGRAPHIC).split()).casefold()
 
 
 def quote_in_evidence(quote: str, evidence: str) -> bool:
     """True when ``quote`` appears verbatim in the fetched ``evidence`` text,
-    ignoring whitespace, case, and markdown markup on either side."""
+    ignoring whitespace, case, typographic punctuation and markdown markup."""
     q = _match_key(quote)
     return bool(q) and q in _match_key(evidence)
 
 
-def attach_quote(path: Path, source_id: int, quote: str, evidence: str) -> dict[str, Any]:
-    """Attach a verbatim quote to a ledger entry after checking it against
-    the evidence text.  Raises SystemExit on unknown id or non-verbatim text —
+def _sha256(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
+
+
+def _bound_evidence(entry: dict[str, Any], evidence: str | None) -> str:
+    """Return the text a quote for ``entry`` must be checked against.
+
+    An entry that recorded the page it read (``artifact_path``) is checked
+    against that artifact, never against an arbitrary file: a ``--from`` text
+    whose sha256 differs from the entry's ``content_hash`` is refused.
+    Entries without an artifact (manual/file:// sources) still need ``--from``.
+    """
+    sid = entry.get("id")
+    art = entry.get("artifact_path")
+    if art:
+        want = entry.get("content_hash")
+        if evidence is not None and want and _sha256(evidence) != want:
+            raise SystemExit(
+                f"error: the --from text is not the page source [{sid}] read (sha256 does not match "
+                f"its content_hash); omit --from to check against its artifact {art}"
+            )
+        try:
+            return Path(art).read_text(encoding="utf-8")
+        except OSError:
+            if evidence is None:
+                raise SystemExit(
+                    f"error: artifact for source [{sid}] is missing ({art}); pass --from with the fetched page text"
+                )
+            return evidence
+    if evidence is None:
+        raise SystemExit(f"error: source [{sid}] has no recorded artifact; pass --from with the fetched page text")
+    return evidence
+
+
+def attach_quote(path: Path, source_id: int, quote: str, evidence: str | None = None) -> dict[str, Any]:
+    """Attach a verbatim quote to a ledger entry after checking it against the
+    page that entry actually read (see ``_bound_evidence``).  Raises SystemExit
+    on unknown id, an evidence file that is not that page, or non-verbatim text —
     a quote the page does not contain is exactly the fabrication this guards
     against."""
     quote = (quote or "").strip()
     if len(_normalize_ws(quote).split()) < 3:
         raise SystemExit("error: quote too short — use at least 3 words of verbatim text")
-    if not quote_in_evidence(quote, evidence):
-        raise SystemExit(
-            "error: quote not found verbatim in the evidence text — "
-            "copy the exact wording from the fetched page, do not paraphrase"
-        )
     with _LedgerLock(path):
         data = load_ledger(path)
         entry = next((s for s in data["sources"] if s["id"] == source_id), None)
         if entry is None:
             raise SystemExit(f"error: no source [{source_id}] in the ledger")
+        if not quote_in_evidence(quote, _bound_evidence(entry, evidence)):
+            raise SystemExit(
+                f"error: quote not found verbatim in the page source [{source_id}] read — "
+                "copy the exact wording from that fetched page, do not paraphrase"
+            )
         quotes = entry.setdefault("quotes", [])
         norm = _match_key(quote)
         if not any(_match_key(q.get("text", "")) == norm for q in quotes):
@@ -317,6 +364,8 @@ def render_sources(
         suffix = f" — {title}" if title else ""
         lines.append(f"[{s['id']}] {s['url']}{suffix}")
         if style == "evidence":
+            if s.get("read_url"):
+                lines.append(f"    (redirected; page read: {s['read_url']})")
             for q in s.get("quotes", []):
                 lines.append(f'    > "{q.get("text", "")}"')
     return "\n".join(lines)
@@ -473,6 +522,35 @@ def verify_draft(
                 "cited sources carry no verbatim evidence quote (run `quote` with the "
                 "fetched page text): " + ", ".join(f"[{i}]" for i in unevidenced)
             )
+        # Known only from a web-search snippet: the page itself was never read.
+        unread = sorted(i for i in cited_set if i in by_id and by_id[i].get("snippet_only")
+                        and not by_id[i].get("retrieved_body"))
+        if unread:
+            errors.append(
+                "cited sources were only seen in a search/listing snippet — read the page "
+                "(`rgw read URL --ledger`) or cite the source's own `rgw call`, and quote that: "
+                + ", ".join(f"[{i}]" for i in unread)
+            )
+        # Every quote on an entry that recorded what it read must be in that artifact
+        # (catches quotes attached before the page was read, or kept across a re-read).
+        mismatched = []
+        for i in sorted(cited_set):
+            entry = by_id.get(i) or {}
+            art = entry.get("artifact_path")
+            if not art or not entry.get("quotes"):
+                continue
+            try:
+                text = Path(art).read_text(encoding="utf-8")
+            except OSError:
+                # Pruned or on another host: its quotes were checked against it when attached.
+                continue
+            if any(not quote_in_evidence(q.get("text", ""), text) for q in entry["quotes"]):
+                mismatched.append(i)
+        if mismatched:
+            errors.append(
+                "cited sources carry quotes that are not in the page that was read — re-quote "
+                "against the artifact: " + ", ".join(f"[{i}]" for i in mismatched)
+            )
 
     over_cited = [s for s in sentences if len(_CITE_RE.findall(s)) > 3]
     if over_cited:
@@ -535,8 +613,8 @@ def main(argv: list[str] | None = None) -> int:
     p_q.add_argument(
         "--from",
         dest="evidence",
-        required=True,
-        help="file with the fetched page text (or - for stdin) the quote must appear in",
+        help="file with the fetched page text (or - for stdin) the quote must appear in; "
+        "optional when the source has a recorded artifact (then it must be that page)",
     )
 
     p_list = sub.add_parser("list", help="show the ledger")
@@ -600,7 +678,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "quote":
         raw = (
-            sys.stdin.read()
+            None
+            if args.evidence is None
+            else sys.stdin.read()
             if args.evidence == "-"
             else Path(args.evidence).read_text(encoding="utf-8")
         )

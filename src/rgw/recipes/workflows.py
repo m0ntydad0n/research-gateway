@@ -9,10 +9,13 @@ import concurrent.futures
 import time
 from typing import TYPE_CHECKING, Any
 
-from rgw.core.models import Citation, Envelope, estimate_tokens, sha256_text, utc_now_iso
+from rgw.core.models import Citation, Envelope, utc_now_iso
 
 if TYPE_CHECKING:
     from rgw.core.router import Gateway
+
+
+_DEEP_READ_CHARS = 4000
 
 
 def _dedupe_citations(envelopes: list[Envelope]) -> list[Citation]:
@@ -37,6 +40,30 @@ def _run_parallel(tasks: list[tuple[str, Any]]) -> dict[str, Envelope]:
             except Exception as exc:
                 results[name] = Envelope(ok=False, source=name, error=str(exc)).finalize()
     return results
+
+
+def _section(name: str, e: Envelope) -> list[str]:
+    """Markdown for one recipe step: its output, or an explicit unavailable line (never silently dropped)."""
+    if e.ok:
+        return [e.markdown, ""] if e.markdown else []
+    return [f"## {name} (unavailable: {e.error})\n"]
+
+
+def _recipe_envelope(source: str, stage: str, sections: list[str], envs: list[Envelope], t0: float, data: dict[str, Any]) -> Envelope:
+    md = "\n".join(sections).strip()
+    total_cost = sum(e.cost_usd for e in envs)
+    return Envelope(
+        ok=any(e.ok for e in envs),
+        source=source,
+        tier="tier2_paid" if total_cost > 0 else "tier1_free",
+        fetched_at=utc_now_iso(),
+        cost_usd=round(total_cost, 6),
+        latency_ms=int((time.monotonic() - t0) * 1000),
+        stage=stage,
+        citations=_dedupe_citations(envs),
+        data=data,
+        markdown=md,
+    ).finalize()
 
 
 def recipe_company_dossier(
@@ -74,34 +101,13 @@ def recipe_company_dossier(
         else "Note: sources are queried by company name independently and are not automatically joined by a verified shared identifier."
     )
     sections = [f"# Company Dossier: {company}", join_note, ""]
-    total_cost = 0.0
     step_meta = {}
     for name, _ in tasks:
         e = res[name]
-        total_cost += e.cost_usd
         step_meta[name] = {"ok": e.ok, "ms": e.latency_ms, "cached": e.cached, "cost_usd": e.cost_usd, "error": e.error}
-        if e.ok and e.markdown:
-            sections.append(e.markdown)
-            sections.append("")
-        elif not e.ok:
-            sections.append(f"## {name} (unavailable: {e.error})\n")
-
-    md = "\n".join(sections).strip()
-    now = utc_now_iso()
-    return Envelope(
-        ok=any(e.ok for e in res.values()),
-        source="recipe.company_dossier",
-        tier="tier2_paid" if total_cost > 0 else "tier1_free",
-        fetched_at=now,
-        content_hash=sha256_text(md),
-        cost_usd=round(total_cost, 6),
-        tokens_est=estimate_tokens(md),
-        latency_ms=int((time.monotonic() - t0) * 1000),
-        stage="recipe_parallel",
-        citations=_dedupe_citations(list(res.values())),
-        data={"company": company, "identity_join_verified": False, "steps": step_meta},
-        markdown=md,
-    ).finalize()
+        sections += _section(name, e)
+    return _recipe_envelope("recipe.company_dossier", "recipe_parallel", sections, list(res.values()), t0,
+                            {"company": company, "identity_join_verified": False, "steps": step_meta})
 
 
 def recipe_topic_sweep(
@@ -138,38 +144,28 @@ def recipe_topic_sweep(
         read_tasks = [(f"read_{i}", (lambda url=u: gw.read(url, max_chars=8000, no_cache=no_cache, run_id=run_id))) for i, u in enumerate(urls_to_read, 1)]
         read_envs = _run_parallel(read_tasks)
 
-    all_envs = list(res.values()) + list(read_envs.values())
-    total_cost = sum(e.cost_usd for e in all_envs)
     sections = [f"# Topic Sweep: {topic}", ""]
     for name in ("web", "hn", "reddit", "news"):
-        e = res[name]
+        sections += _section(name, res[name])
+    for i, url in enumerate(urls_to_read, 1):
+        e = read_envs[f"read_{i}"]
         if e.ok and e.markdown:
-            sections.append(e.markdown)
-            sections.append("")
-    for name, e in sorted(read_envs.items()):
-        if e.ok and e.markdown:
-            sections.append(f"## Deep Read ({name})\n" + e.markdown[:4000])
-            sections.append("")
-
-    md = "\n".join(sections).strip()
-    return Envelope(
-        ok=any(e.ok for e in all_envs),
-        source="recipe.topic_sweep",
-        tier="tier2_paid" if total_cost > 0 else "tier1_free",
-        fetched_at=utc_now_iso(),
-        content_hash=sha256_text(md),
-        cost_usd=round(total_cost, 6),
-        tokens_est=estimate_tokens(md),
-        latency_ms=int((time.monotonic() - t0) * 1000),
-        stage="recipe_parallel",
-        citations=_dedupe_citations(all_envs),
-        data={
+            body = e.markdown[:_DEEP_READ_CHARS]
+            if len(e.markdown) > _DEEP_READ_CHARS:
+                total = (e.data or {}).get("chars", len(e.markdown)) if isinstance(e.data, dict) else len(e.markdown)
+                body += (f"\n[... truncated at {_DEEP_READ_CHARS} of {total} chars; "
+                         f"full text: {e.raw_artifact_path or f'rgw read {url}'}]")
+            sections += [f"## Deep Read (read_{i})\n" + body, ""]
+        else:
+            sections += _section(f"Deep Read (read_{i}) {url}", e)
+    return _recipe_envelope(
+        "recipe.topic_sweep", "recipe_parallel", sections, list(res.values()) + list(read_envs.values()), t0,
+        {
             "topic": topic,
             "urls_read": urls_to_read,
-            "steps": {k: {"ok": v.ok, "ms": v.latency_ms, "cost_usd": v.cost_usd} for k, v in {**res, **read_envs}.items()},
+            "steps": {k: {"ok": v.ok, "ms": v.latency_ms, "cost_usd": v.cost_usd, "error": v.error} for k, v in {**res, **read_envs}.items()},
         },
-        markdown=md,
-    ).finalize()
+    )
 
 
 def recipe_read_urls(
@@ -185,32 +181,17 @@ def recipe_read_urls(
     tasks = [(f"url_{i}", (lambda url=u: gw.read(url, max_chars=max_chars, allow_paid=allow_paid, no_cache=no_cache, run_id=run_id))) for i, u in enumerate(urls, 1)]
     res = _run_parallel(tasks)
     sections = [f"# Batch Read ({len(urls)} URLs)", ""]
-    total_cost = 0.0
     step_meta = []
     for i, u in enumerate(urls, 1):
         e = res[f"url_{i}"]
-        total_cost += e.cost_usd
         step_meta.append({"url": u, "ok": e.ok, "stage": e.stage, "ms": e.latency_ms, "tokens": e.tokens_est, "error": e.error})
         if e.ok and e.markdown:
             sections.append(e.markdown)
             sections.append("\n---\n")
         else:
             sections.append(f"## Failed: {u}\nError: {e.error}\n")
-    md = "\n".join(sections).strip()
-    return Envelope(
-        ok=any(e.ok for e in res.values()),
-        source="recipe.read_urls",
-        tier="tier2_paid" if total_cost > 0 else "tier1_free",
-        fetched_at=utc_now_iso(),
-        content_hash=sha256_text(md),
-        cost_usd=round(total_cost, 6),
-        tokens_est=estimate_tokens(md),
-        latency_ms=int((time.monotonic() - t0) * 1000),
-        stage="recipe_batch_read",
-        citations=_dedupe_citations(list(res.values())),
-        data={"count": len(urls), "succeeded": sum(1 for x in step_meta if x["ok"]), "results": step_meta},
-        markdown=md,
-    ).finalize()
+    return _recipe_envelope("recipe.read_urls", "recipe_batch_read", sections, list(res.values()), t0,
+                            {"count": len(urls), "succeeded": sum(1 for x in step_meta if x["ok"]), "results": step_meta})
 
 
 def recipe_academic_scan(
@@ -231,22 +212,6 @@ def recipe_academic_scan(
     res = _run_parallel(tasks)
     sections = [f"# Academic Scan: {query}", ""]
     for name in ("openalex", "arxiv", "pubmed", "crossref"):
-        e = res[name]
-        if e.ok and e.markdown:
-            sections.append(e.markdown)
-            sections.append("")
-    md = "\n".join(sections).strip()
-    return Envelope(
-        ok=any(e.ok for e in res.values()),
-        source="recipe.academic_scan",
-        tier="tier1_free",
-        fetched_at=utc_now_iso(),
-        content_hash=sha256_text(md),
-        cost_usd=0.0,
-        tokens_est=estimate_tokens(md),
-        latency_ms=int((time.monotonic() - t0) * 1000),
-        stage="recipe_academic",
-        citations=_dedupe_citations(list(res.values())),
-        data={"query": query, "steps": {k: {"ok": v.ok, "ms": v.latency_ms, "count": (v.data or {}).get("count", 0)} for k, v in res.items()}},
-        markdown=md,
-    ).finalize()
+        sections += _section(name, res[name])
+    steps = {k: {"ok": v.ok, "ms": v.latency_ms, "count": (v.data or {}).get("count", 0), "error": v.error} for k, v in res.items()}
+    return _recipe_envelope("recipe.academic_scan", "recipe_academic", sections, list(res.values()), t0, {"query": query, "steps": steps})

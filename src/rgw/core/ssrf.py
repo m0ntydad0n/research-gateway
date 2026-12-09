@@ -8,7 +8,8 @@ How it works:
 2. On EVERY request and EVERY HTTP 30x redirect hop, the hostname is resolved
    once through `resolver`.
 3. Fail-closed: empty/unresolvable DNS results are rejected.
-4. EVERY resolved IP (IPv4 and IPv6, including IPv4-mapped IPv6) must be
+4. EVERY resolved IP (IPv4 and IPv6; IPv4-mapped, NAT64 64:ff9b::/96 and IPv4-compatible
+   ::/96 addresses are judged by their embedded IPv4) must be
    globally routable and outside loopback, RFC1918, link-local (169.254.0.0/16),
    CGNAT/Tailscale (100.64.0.0/10), IPv6 ULA (fc00::/7), multicast, reserved,
    and unspecified ranges.
@@ -55,6 +56,15 @@ BLOCKED_V6_NETS = (
     ipaddress.ip_network("ff00::/8"),           # Multicast
     ipaddress.ip_network("100::/64"),
     ipaddress.ip_network("2001:db8::/32"),
+    ipaddress.ip_network("64:ff9b:1::/48"),     # Local-use NAT64 (RFC 8215): embedding varies by site
+)
+
+# IPv6 ranges whose low 32 bits are an IPv4 address the packet ends up at (NAT64 well-known
+# prefix, deprecated IPv4-compatible). Judge them by the embedded IPv4.
+EMBEDDED_V4_NETS = (
+    ipaddress.ip_network("64:ff9b::/96"),
+    ipaddress.ip_network("::/96"),
+    ipaddress.ip_network("::ffff:0:0:0/96"),  # SIIT IPv4-translated (RFC 6145)
 )
 
 MAX_REDIRECTS = 5
@@ -75,8 +85,11 @@ def is_ip_public(ip_str: str) -> bool:
     except ValueError:
         return False
 
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        ip = ip.ipv4_mapped
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        elif any(ip in net for net in EMBEDDED_V4_NETS):
+            ip = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
 
     if isinstance(ip, ipaddress.IPv4Address):
         if any(ip in net for net in BLOCKED_V4_NETS):

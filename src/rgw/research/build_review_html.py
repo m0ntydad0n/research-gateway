@@ -24,6 +24,8 @@ import sys
 from pathlib import Path
 from urllib.parse import urlsplit
 
+LIST_RE = re.compile(r"^(\s*)([-*]|\d+\.)\s+(.*)$")
+
 
 def safe_href(value):
     value = html.unescape(str(value)).strip()
@@ -31,9 +33,6 @@ def safe_href(value):
         return "#"
     parsed = urlsplit(value)
     return html.escape(value, quote=True) if parsed.scheme.lower() in {"http", "https", "file"} or value.startswith("#") else "#"
-
-
-LIST_RE = re.compile(r"^(\s*)([-*]|\d+\.)\s+(.*)$")
 
 
 def slug(s):
@@ -229,7 +228,9 @@ body{margin:0;font:16px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,He
 #side .tools{margin-top:18px;border-top:1px solid var(--line);padding-top:12px}
 #side button,.notebtn{font:inherit;font-size:12.5px;border:1px solid var(--line);background:#fff;border-radius:6px;padding:4px 9px;cursor:pointer}
 #side button{display:block;width:100%;margin:5px 0;text-align:left}
-#main{margin-left:300px;padding:28px 48px 120px;max-width:1040px}
+#main{margin-left:300px;padding:28px 48px 120px;max-width:1040px;overflow-wrap:anywhere}
+.dochead code{overflow-wrap:anywhere}#mobiletoc{display:none}
+.tablewrap:focus-visible,a:focus-visible,button:focus-visible,summary:focus-visible,textarea:focus-visible{outline:3px solid #255ab0;outline-offset:3px}
 section.docsec{display:none}section.docsec.active{display:block}
 .dochead{border:1px solid var(--line);background:#fff;border-radius:10px;padding:12px 16px;margin:0 0 22px;font-size:13.5px;color:var(--mut)}.dochead b{color:var(--fg)}
 h1{font-size:28px;line-height:1.25;margin:.2em 0 .6em}h2{font-size:22px;margin:2em 0 .5em;padding-top:.4em;border-top:1px solid var(--line)}
@@ -251,10 +252,11 @@ ol.sources li:target{box-shadow:0 0 0 2px var(--acc)}.sid{font-weight:700;color:
 .url{font-size:12px;color:var(--mut);word-break:break-all}details summary{cursor:pointer;font-size:12.5px;color:var(--mut);margin-top:4px}
 .notebtn{margin-left:10px;vertical-align:middle;color:var(--mut)}.notebtn.has{background:var(--judgbg);color:var(--judg);border-color:#efd9a6}
 .notebox textarea{width:100%;min-height:90px;font:14px/1.45 inherit;padding:8px 10px;border:1px solid #efd9a6;background:#fffaf0;border-radius:8px}
-#pop{position:fixed;z-index:9;max-width:440px;background:#fff;border:1px solid var(--line);box-shadow:0 8px 28px rgba(0,0,0,.14);border-radius:9px;padding:10px 12px;font-size:13px;line-height:1.45;display:none}
+#pop{position:fixed;z-index:9;max-width:min(440px,calc(100vw - 16px));background:#fff;border:1px solid var(--line);box-shadow:0 8px 28px rgba(0,0,0,.14);border-radius:9px;padding:10px 12px;font-size:13px;line-height:1.45;display:none}
 #pop .t{font-weight:600;margin-bottom:3px}#pop .u{color:var(--mut);font-size:11.5px;word-break:break-all;margin-bottom:6px}#pop .q{border-left:3px solid #c9c3b6;padding-left:8px;color:#3d3d40}
 .legend{font-size:12px;color:var(--mut);margin-top:10px;line-height:1.5}
-@media print{#side,.notebtn,.notebox,#pop{display:none!important}#main{margin:0;padding:0;max-width:none}section.docsec{display:block!important;page-break-before:always}}
+@media(max-width:760px){#side{position:static;width:auto;bottom:auto;border-right:0;padding:18px 16px}#side .toc{display:none!important}#mobiletoc{display:block;margin:8px 0}#mobiletoc summary,#mobiletoc a{min-height:44px;display:flex;align-items:center}#mobiletoc summary{padding:10px 0;cursor:pointer;font-weight:600;color:var(--fg);font-size:14px}#mobiletoc a{padding:8px 0;color:var(--acc);text-decoration:none}#pop{left:8px!important;right:8px!important;width:auto!important}#main{margin-left:0;padding:18px 16px 80px;max-width:100%}#side .tools button,.notebtn{min-height:44px}#side .legend{font-size:13px}#main table{width:100%;min-width:0}#main table,#main tbody,#main tr,#main td{display:block}#main thead{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0)}#main tr{margin-bottom:16px;border:1px solid var(--line);border-radius:6px}#main td{border:0;border-bottom:1px solid var(--line);padding:10px}#main td:before{content:attr(data-label);display:block;font-weight:700;color:var(--mut);font-size:12px;margin-bottom:3px}#main td:last-child{border-bottom:0}#main pre{max-width:100%;overflow:auto}.dochead{font-size:12px}}
+@media print{#side,#mobiletoc,.notebtn,.notebox,#pop{display:none!important}.tablewrap{overflow:visible}#main{margin:0;padding:0;max-width:none}section.docsec{display:block!important;page-break-before:always}}
 """
 
 JS = r"""
@@ -318,6 +320,54 @@ document.getElementById('exportnotes').addEventListener('click', () => {
   a.download = 'review-notes.md'; a.click();
 });
 document.getElementById('printall').addEventListener('click', () => window.print());
+(() => {
+  const side = document.querySelector('#side');
+  const rebuildMobileToc = () => {
+    const old = document.getElementById('mobiletoc'); if (old) old.remove();
+    const activeDoc = side ? side.querySelector('.doc.active') : null;
+    const tocEl = activeDoc ? activeDoc.nextElementSibling : null;
+    const links = tocEl && tocEl.classList.contains('toc') ? [...tocEl.querySelectorAll('a.h2')] : [];
+    if (!side || !links.length) return;
+    const details = document.createElement('details'); details.id = 'mobiletoc';
+    const summary = document.createElement('summary'); summary.textContent = 'Jump to a section';
+    const nav = document.createElement('nav'); nav.setAttribute('aria-label', 'Section navigation');
+    details.append(summary, nav);
+    links.forEach(a => { const copy = a.cloneNode(true); copy.removeAttribute('id'); nav.append(copy); });
+    const tools = side.querySelector('.tools');
+    if (tools) tools.before(details); else side.append(details);
+    details.addEventListener('click', e => {
+      const a = e.target.closest('a'); if (!a) return;
+      const id = decodeURIComponent(a.hash.slice(1));
+      details.open = false;
+      requestAnimationFrame(() => document.getElementById(id)?.scrollIntoView());
+    });
+  };
+  const origShow = show;
+  show = function(doc, anchor) { origShow(doc, anchor); rebuildMobileToc(); };
+  const wrappers = [...document.querySelectorAll('.tablewrap')];
+  wrappers.forEach((w, i) => {
+    const headings = [...document.querySelectorAll('h2,h3,h4')].filter(h => h.compareDocumentPosition(w) & Node.DOCUMENT_POSITION_FOLLOWING);
+    const label = headings.length ? headings[headings.length - 1].textContent.trim() : 'Table ' + (i + 1);
+    w.setAttribute('role', 'region'); w.setAttribute('aria-label', label);
+    const table = w.querySelector('table'); if (!table) return;
+    table.setAttribute('role', 'table'); table.setAttribute('aria-label', label);
+    table.querySelectorAll('thead,tbody').forEach(g => g.setAttribute('role', 'rowgroup'));
+    const headers = [...table.querySelectorAll('thead th')];
+    headers.forEach((th, j) => { th.id = 'review-table-' + i + '-col-' + j; th.setAttribute('role', 'columnheader'); th.scope = 'col'; });
+    table.querySelectorAll('tr').forEach(tr => tr.setAttribute('role', 'row'));
+    table.querySelectorAll('tbody tr').forEach(tr => [...tr.cells].forEach((td, j) => {
+      td.setAttribute('role', 'cell');
+      if (td.colSpan === 1 && headers[j]) { td.dataset.label = headers[j].textContent.trim(); td.setAttribute('headers', headers[j].id); }
+    }));
+  });
+  const setTabStops = () => wrappers.forEach(w => { if (w.scrollWidth > w.clientWidth + 1) w.tabIndex = 0; else w.removeAttribute('tabindex'); });
+  setTabStops(); window.addEventListener('resize', setTabStops);
+  document.querySelectorAll('.notebox textarea').forEach(t => {
+    const h = document.getElementById(t.dataset.key || '');
+    t.setAttribute('aria-label', 'Notes for ' + (h ? h.childNodes[0].textContent.trim() : 'this section'));
+  });
+  document.addEventListener('keydown', e => { if (e.key === 'Escape' && pop) pop.style.display = 'none'; });
+})();
 refreshNoteButtons(); route();
 """
 
@@ -346,6 +396,7 @@ def main():
     store = "review-notes-" + slug(a.title)
     page = ("<!doctype html><html lang=en><head><meta charset=utf-8>"
             '<meta name=viewport content="width=device-width,initial-scale=1">'
+            '<meta name="robots" content="noindex,nofollow">'
             f"<title>{html.escape(a.title)}</title><style>{CSS}</style></head><body data-store=\"{store}\">"
             f'<nav id="side">{"".join(side)}</nav><main id="main">{"".join(secs)}</main><div id="pop"></div>'
             f'<script type="application/json" id="srcdata">{data}</script><script>{JS}</script></body></html>')

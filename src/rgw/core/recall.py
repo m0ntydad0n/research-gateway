@@ -6,6 +6,7 @@ directories and filesystem permissions are required for mutually untrusted users
 from __future__ import annotations
 
 import os
+import contextlib
 import json
 import pathlib
 import re
@@ -170,7 +171,7 @@ class RecallIndex:
         return conn
 
     def _init_db(self) -> None:
-        with self._connect() as conn:
+        with contextlib.closing(self._connect()) as conn, conn:
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS indexed_files (
@@ -234,7 +235,7 @@ class RecallIndex:
         removed = 0
         chunks_written = 0
 
-        with self._connect() as conn:
+        with contextlib.closing(self._connect()) as conn, conn:
             if rebuild:
                 conn.execute("DELETE FROM indexed_files")
                 conn.execute("DELETE FROM research_fts")
@@ -335,31 +336,36 @@ class RecallIndex:
             sql_params.append(cutoff)
 
         capped = min(max(int(limit or 8), 1), 25)
+        # Dedupe (path, heading) in SQL BEFORE the LIMIT: a long section split into many
+        # windows must not fill every row.  SQLite bare columns with MIN() come from the
+        # best-ranked window of each group; snippet() then runs only for those winners.
+        # MATERIALIZED keeps the FTS5 auxiliary function out of the aggregate.
         sql = f"""
-            SELECT path, project, venture, heading, snippet(research_fts, 4, '[', ']', ' ... ', 28) AS snip,
-                   mtime, bm25(research_fts, 1.0, 2.0, 0.0, 3.0, 1.0, 0.0) AS rank
-            FROM research_fts
-            WHERE {' AND '.join(where_clauses)}
-            ORDER BY rank ASC, mtime DESC
-            LIMIT ?
+            WITH hits AS MATERIALIZED (
+                SELECT rowid AS rid, path, heading, mtime, bm25(research_fts, 1.0, 2.0, 0.0, 3.0, 1.0, 0.0) AS rank
+                FROM research_fts
+                WHERE {' AND '.join(where_clauses)}
+            ),
+            best AS (
+                SELECT rid, MIN(rank) AS rank FROM hits GROUP BY path, heading ORDER BY rank ASC, mtime DESC LIMIT ?
+            )
+            SELECT path, project, venture, heading, snippet(research_fts, 4, '[', ']', ' ... ', 28), mtime, best.rank
+            FROM research_fts JOIN best ON research_fts.rowid = best.rid
+            WHERE research_fts MATCH ?
+            ORDER BY best.rank ASC, mtime DESC
         """
-        sql_params.append(capped * 2)
+        sql_params += [capped, fts_q]
 
-        with self._connect() as conn:
+        with contextlib.closing(self._connect()) as conn, conn:
             rows = conn.execute(sql, sql_params).fetchall()
 
         items: list[dict[str, Any]] = []
-        seen_path_heading: set[tuple[str, str]] = set()
         for fpath, project, vbucket, heading, snip, mtime, rank in rows:
             # Extra code-level defense against any unexpected leakage
             if vbucket in denied:
                 continue
             if not req_venture and (str(vbucket).startswith("client_") or vbucket == "unclassified"):
                 continue
-            key = (str(fpath), str(heading))
-            if key in seen_path_heading:
-                continue
-            seen_path_heading.add(key)
             age_days = max(0.0, (now_ts - float(mtime)) / 86400.0)
             items.append(
                 {

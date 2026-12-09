@@ -20,12 +20,30 @@ from typing import Any
 
 import httpx
 
-from rgw.core.models import Citation, Envelope, estimate_tokens, sha256_text, utc_now_iso
+from rgw.core.models import Citation, Envelope, utc_now_iso
 from rgw.core.sanitizer import sanitize_markdown, sanitize_text
 
 SEC_IDENTITY = os.environ.get("RGW_SEC_IDENTITY", "ResearchGateway/0.1 research-gateway@example.org")
 SEC_HEADERS = {"User-Agent": SEC_IDENTITY, "Accept": "application/json"}
 _SEC_TICKERS_CACHE: dict[str, Any] = {"fetched_at": 0.0, "rows": []}
+
+
+def _is_html_response(resp: httpx.Response) -> bool:
+    """HTTP-200 HTML trap: error/consent pages served where JSON/CSV/XML was expected (shared by tier-1 adapters)."""
+    ctype = (resp.headers.get("content-type") or "").lower()
+    head = (resp.text or "").lstrip()[:200].lower()
+    return "html" in ctype or head.startswith("<!doctype html") or head.startswith("<html")
+
+
+def _sanitize_nested(val: Any) -> Any:
+    """Sanitize every string (keys included) in nested JSON-like data (shared by tier-1 adapters)."""
+    if isinstance(val, str):
+        return sanitize_text(val)[0]
+    if isinstance(val, list):
+        return [_sanitize_nested(v) for v in val]
+    if isinstance(val, dict):
+        return {sanitize_text(str(k))[0]: _sanitize_nested(v) for k, v in val.items()}
+    return val
 
 
 def _init_edgar():
@@ -86,8 +104,6 @@ def _sec_ticker_exchange_lookup(query: str, limit: int = 10, timeout: float = 15
             ok=True,
             source="sec.company_filings",
             fetched_at=now,
-            content_hash=sha256_text(md),
-            tokens_est=estimate_tokens(md),
             latency_ms=int((time.monotonic() - t0) * 1000),
             stage="sec_tickers_exchange",
             citations=citations,
@@ -127,8 +143,6 @@ def sec_company_filings(ticker_or_cik: str, form: str | None = None, limit: int 
             ok=True,
             source="sec.company_filings",
             fetched_at=now,
-            content_hash=sha256_text(md),
-            tokens_est=estimate_tokens(md),
             latency_ms=int((time.monotonic() - t0) * 1000),
             stage="edgartools",
             citations=citations,
@@ -146,23 +160,30 @@ def sec_xbrl_facts(ticker_or_cik: str) -> Envelope:
         comp = edgar.Company(ticker_or_cik.strip())
         facts = comp.get_facts()
         now = utc_now_iso()
-        # Extract compact summary of key financial statements if available
-        summary: dict[str, Any] = {"name": comp.name, "cik": str(comp.cik)}
+        # Full statement text; the router's compact spill saves oversize output to an artifact.
+        errors: dict[str, str] = {}
+        summary: dict[str, Any] = {"name": comp.name, "cik": str(comp.cik), "statement_errors": errors}
         md_lines = [f"# SEC XBRL Facts: {comp.name} (CIK {comp.cik})", ""]
-        for label, attr in (("Income Statement", "income_statement"), ("Balance Sheet", "balance_sheet"), ("Cash Flow", "cashflow_statement")):
+        # edgartools 6.x names it cash_flow_statement; older releases used cashflow_statement.
+        for label, attrs in (("Income Statement", ("income_statement",)), ("Balance Sheet", ("balance_sheet",)),
+                             ("Cash Flow", ("cash_flow_statement", "cashflow_statement"))):
+            attr = next((a for a in attrs if callable(getattr(facts, a, None))), attrs[0])
             fn = getattr(facts, attr, None)
-            if callable(fn):
-                try:
-                    stmt = fn()
-                    if stmt is not None:
-                        txt = sanitize_text(str(stmt))[0][:2200]
-                        summary[attr] = txt
-                        md_lines.append(f"## {label}\n{txt}\n")
-                except Exception:
-                    pass
-        if len(md_lines) == 2:
+            try:
+                if not callable(fn):
+                    raise AttributeError(f"edgartools has no {attr}()")
+                stmt = fn()
+                if stmt is None:
+                    raise ValueError("no statement returned")
+                txt = sanitize_text(str(stmt))[0]
+                summary[attr] = txt
+                md_lines.append(f"## {label}\n{txt}\n")
+            except Exception as exc:
+                errors[attr] = sanitize_text(str(exc) or type(exc).__name__)[0]
+                md_lines.append(f"## {label} (unavailable: {errors[attr]})\n")
+        if len(errors) == 3:
             # Fallback raw facts summary
-            raw_str = sanitize_text(str(facts))[0][:4000]
+            raw_str = sanitize_text(str(facts))[0]
             summary["raw_summary"] = raw_str
             md_lines.append(raw_str)
         md = "\n".join(md_lines)
@@ -171,8 +192,6 @@ def sec_xbrl_facts(ticker_or_cik: str) -> Envelope:
             ok=True,
             source="sec.xbrl_facts",
             fetched_at=now,
-            content_hash=sha256_text(md),
-            tokens_est=estimate_tokens(md),
             latency_ms=int((time.monotonic() - t0) * 1000),
             stage="edgartools",
             citations=[Citation(url=url, title=f"SEC EDGAR XBRL: {comp.name}", fetched_at=now)],
@@ -197,8 +216,12 @@ def sec_full_text_search(query: str, forms: str | None = None, limit: int = 10) 
         r.raise_for_status()
         raw = r.json()
         hits = ((raw.get("hits") or {}).get("hits") or [])[:limit]
+        total_raw = (raw.get("hits") or {}).get("total") or {}
+        total = total_raw.get("value", len(hits))
+        relation = total_raw.get("relation") or "eq"  # Elasticsearch: "gte" means a lower bound (capped at 10,000)
+        total_lbl = f"≥{total:,}" if relation == "gte" and isinstance(total, int) else str(total)
         now = utc_now_iso()
-        items, citations, md_lines = [], [], [f"# SEC EDGAR Full-Text Search: {query}", ""]
+        items, citations, md_lines = [], [], [f"# SEC EDGAR Full-Text Search: {query}", f"Showing {len(hits)} of {total_lbl} matching filings.", ""]
         for h in hits:
             src = h.get("_source") or {}
             names = src.get("display_names") or []
@@ -217,12 +240,10 @@ def sec_full_text_search(query: str, forms: str | None = None, limit: int = 10) 
             ok=True,
             source="sec.full_text_search",
             fetched_at=now,
-            content_hash=sha256_text(md),
-            tokens_est=estimate_tokens(md),
             latency_ms=int((time.monotonic() - t0) * 1000),
             stage="sec_efts",
             citations=citations,
-            data={"query": query, "total": (raw.get("hits") or {}).get("total", {}).get("value", len(items)), "items": items},
+            data={"query": query, "total": total, "total_relation": relation, "items": items},
             markdown=md,
         ).finalize()
     except Exception as exc:
@@ -247,16 +268,6 @@ def _parse_gleif_address(addr: Any) -> dict[str, Any]:
 def _fmt_gleif_addr(addr: dict[str, Any]) -> str:
     parts = [p for p in (addr.get("city"), addr.get("region"), addr.get("country")) if p]
     return ", ".join(parts) or "n/a"
-
-
-def _sanitize_nested(val: Any) -> Any:
-    if isinstance(val, str):
-        return sanitize_text(val)[0]
-    if isinstance(val, list):
-        return [_sanitize_nested(v) for v in val]
-    if isinstance(val, dict):
-        return {sanitize_text(str(k))[0]: _sanitize_nested(v) for k, v in val.items()}
-    return val
 
 
 def _parse_gleif_record(rec: dict[str, Any]) -> dict[str, Any]:
@@ -476,8 +487,6 @@ def kyb_gleif_lei(
                 ok=True,
                 source="kyb.gleif_lei",
                 fetched_at=now,
-                content_hash=sha256_text(md),
-                tokens_est=estimate_tokens(md),
                 latency_ms=int((time.monotonic() - t0) * 1000),
                 stage="gleif_v1_detail",
                 sanitizer_stats=stats,
@@ -528,8 +537,6 @@ def kyb_gleif_lei(
             ok=True,
             source="kyb.gleif_lei",
             fetched_at=now,
-            content_hash=sha256_text(md),
-            tokens_est=estimate_tokens(md),
             latency_ms=int((time.monotonic() - t0) * 1000),
             stage="gleif_v1",
             sanitizer_stats=stats,
@@ -552,6 +559,20 @@ FRED_PRESETS: dict[str, str] = {
     "DIESEL": "GASDESW",
     "HOUSING": "CSUSHPISA",
     "MORTGAGE30": "MORTGAGE30US",
+}
+
+# Title | units, seasonal adjustment | frequency, as published on fred.stlouisfed.org/series/<id> (checked 2026-12-09).
+_FRED_PRESET_TITLES: dict[str, str] = {
+    "DGS10": "Market Yield on U.S. Treasury Securities at 10-Year Constant Maturity | Percent, Not Seasonally Adjusted | Daily",
+    "DGS2": "Market Yield on U.S. Treasury Securities at 2-Year Constant Maturity | Percent, Not Seasonally Adjusted | Daily",
+    "VIXCLS": "CBOE Volatility Index: VIX | Index, Not Seasonally Adjusted | Daily, Close",
+    "SP500": "S&P 500 | Index, Not Seasonally Adjusted | Daily, Close",
+    "CPIAUCSL": "Consumer Price Index for All Urban Consumers: All Items in U.S. City Average | Index 1982-1984=100, Seasonally Adjusted | Monthly",
+    "UNRATE": "Unemployment Rate | Percent, Seasonally Adjusted | Monthly",
+    "FEDFUNDS": "Federal Funds Effective Rate | Percent, Not Seasonally Adjusted | Monthly",
+    "GASDESW": "US Diesel Sales Price | Dollars per Gallon, Not Seasonally Adjusted | Weekly, Ending Monday",
+    "CSUSHPISA": "S&P Cotality Case-Shiller U.S. National Home Price Index | Index Jan 2000=100, Seasonally Adjusted | Monthly",
+    "MORTGAGE30US": "30-Year Fixed Rate Mortgage Average in the United States | Percent, Not Seasonally Adjusted | Weekly, Ending Thursday",
 }
 
 
@@ -577,9 +598,7 @@ def macro_fred(
             params["coed"] = e_date
         r = httpx.get("https://fred.stlouisfed.org/graph/fredgraph.csv", params=params, timeout=15.0, follow_redirects=True)
         r.raise_for_status()
-        ctype = (r.headers.get("content-type") or "").lower()
-        head = (r.text or "").lstrip()[:200].lower()
-        if "html" in ctype or head.startswith("<!doctype html") or head.startswith("<html"):
+        if _is_html_response(r):
             raise ValueError(f"FRED returned HTML instead of CSV for {sid}")
         reader = list(csv.reader(io.StringIO(r.text)))
         if len(reader) < 2 or len(reader[0]) < 2:
@@ -596,8 +615,9 @@ def macro_fred(
         first_date = obs[0]["date"]
         last_date = obs[-1]["date"]
         truncated = len(obs) > len(tail)
+        title = _FRED_PRESET_TITLES.get(sid)
         md_lines = [
-            f"# FRED Series: {sid}",
+            f"# FRED Series: {sid}" + (f" — {title}" if title else ""),
             f"Latest: {latest.get('date')} = {latest.get('value')} (numeric obs: {len(obs)}, span: {first_date} to {last_date})",
         ]
         if truncated:
@@ -615,13 +635,12 @@ def macro_fred(
             ok=True,
             source="macro.fred",
             fetched_at=now,
-            content_hash=sha256_text(md),
-            tokens_est=estimate_tokens(md),
             latency_ms=int((time.monotonic() - t0) * 1000),
             stage="fred_csv",
             citations=[Citation(url=page_url, title=f"FRED {sid}", fetched_at=now, snippet=f"Latest {latest.get('date')}: {latest.get('value')}")],
             data={
                 "series_id": sid,
+                "title": title,
                 "requested_start_date": s_date,
                 "requested_end_date": e_date,
                 "first_observation_date": first_date,
@@ -784,8 +803,6 @@ def jobs_ats_board(
             ok=True,
             source="jobs.ats_board",
             fetched_at=now,
-            content_hash=sha256_text(md),
-            tokens_est=estimate_tokens(md),
             latency_ms=int((time.monotonic() - t0) * 1000),
             stage=f"ats_{provider}",
             citations=citations,
