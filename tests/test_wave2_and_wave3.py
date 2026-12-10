@@ -29,7 +29,7 @@ from rgw.server.mcp_server import describe_source, discover_sources, mcp
 def test_catalog_and_discovery(tmp_path: pathlib.Path):
     gw = Gateway(state_dir=tmp_path, daemon_url="")
     assert len(SOURCES) == 50
-    assert len(RECIPES) == 4
+    assert len(RECIPES) == 5
     assert len(gw.discover(pack="web")) == 7
     assert len(gw.discover(pack="company")) == 7
     assert len(gw.discover(pack="tech")) == 8
@@ -211,4 +211,4 @@ def test_daemon_new_discovery_and_recipes_endpoints():
     assert len(r.json()) == 7
     r2 = client.get("/v1/recipes")
     assert r2.status_code == 200
-    assert set(r2.json().keys()) == {"company_dossier", "topic_sweep", "read_urls", "academic_scan"}
+    assert set(r2.json().keys()) == {"company_dossier", "topic_sweep", "read_urls", "academic_scan", "expert_scan"}

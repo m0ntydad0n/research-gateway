@@ -89,6 +89,7 @@ from rgw.extract.pipeline import extract_url
 from rgw.recipes.workflows import (
     recipe_academic_scan,
     recipe_company_dossier,
+    recipe_expert_scan,
     recipe_read_urls,
     recipe_topic_sweep,
 )
@@ -746,6 +747,7 @@ RECIPE_HANDLERS: dict[str, Callable[..., Envelope]] = {
     "topic_sweep": recipe_topic_sweep,
     "read_urls": recipe_read_urls,
     "academic_scan": recipe_academic_scan,
+    "expert_scan": recipe_expert_scan,
 }
 
 RECIPES: dict[str, dict[str, Any]] = {
@@ -764,6 +766,18 @@ RECIPES: dict[str, dict[str, Any]] = {
     "academic_scan": {
         "summary": "Parallel literature scan across OpenAlex, arXiv, PubMed, and Crossref ($0)",
         "params_schema": {"query": "str", "limit": "int=5"},
+    },
+    "expert_scan": {
+        "summary": "Human-expert & practitioner inspiration scan: personal sites, certified partner/teardown domain packs, $0 deep reads & visual_handoff",
+        "params_schema": {
+            "topic": "str",
+            "domain": "auto|design|engineering|dataviz|growth|product|trades|general",
+            "mode": "craft|practitioners|both",
+            "read_top": "int=3",
+            "limit": "int=8",
+            "include_feeds": "bool=False",
+            "serper_fallback": "bool=False",
+        },
     },
 }
 

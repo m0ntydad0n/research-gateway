@@ -23,6 +23,7 @@ Use when a question needs external evidence, prior local research, or an evidenc
 - Use `research.pubmed` with `pmid=<digits>` or `pmcid=PMC<digits>` for exact article metadata and available body excerpts. Both IDs, when supplied, must identify the same article. Check `full_text_status`, `body_retrieved`, `body_truncated`, and license evidence; accessible text is not automatic permission to redistribute it.
 - For `jobs.ats_board`, follow `next_offset` rather than computing it from displayed counts. SmartRecruiters offsets refer to upstream postings; other providers use offsets into filtered results. A filter may cover only the fetched page. An unknown upstream total remains unknown.
 - Check coverage warnings and units in every result. Missing BLS years, missing FRED observations, truncated sections, and partial Treasury pages are not complete histories. Treasury `limit` counts rows, not days.
+- Use `rgw recipe expert_scan -P topic="..." -P domain=auto|design|engineering|dataviz|growth|product|trades -P mode=craft|practitioners|both [--allow-paid]` to find real human experts and inspectable work across personal sites, certified partner directories, teardown hubs, and peer-voted communities; follow its `visual_handoff` list for visual/WAF-blocked galleries instead of scraping them directly.
 
 ## Offline acceptance
 

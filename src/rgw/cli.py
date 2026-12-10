@@ -154,7 +154,7 @@ def call(
 
 @app.command()
 def recipe(
-    recipe_name: str = typer.Argument(..., help="company_dossier | topic_sweep | read_urls | academic_scan"),
+    recipe_name: str = typer.Argument(..., help="company_dossier | topic_sweep | read_urls | academic_scan | expert_scan"),
     param: Optional[List[str]] = typer.Option(None, "--param", "-P", help="Repeatable key=value parameter"),
     json_params: Optional[str] = typer.Option(None, "--json-params", "-j", help="JSON object of parameters"),
     fmt: str = typer.Option("md", "--format", "-f", help="md | compact | json"),

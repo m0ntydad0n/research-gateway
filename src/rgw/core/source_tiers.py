@@ -114,9 +114,13 @@ PRACTITIONER_HOSTS = {
 def classify_source_tier(source_id: str | None = None, url: str | None = None) -> str:
     """Classify a source or URL into a deterministic evidence tier."""
     src = (source_id or "").strip().lower()
-    parsed = urlparse((url or "").strip())
-    host = (parsed.hostname or "").lower()
-    path = (parsed.path or "").lower()
+    try:
+        parsed = urlparse((url or "").strip())
+        host = (parsed.hostname or "").lower()
+        path = (parsed.path or "").lower()
+    except ValueError:
+        host = ""
+        path = ""
 
     # URL-specific overrides first for web.read / search / general URLs
     if host:

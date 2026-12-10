@@ -79,7 +79,7 @@ def run_recipe(
     params: dict[str, Any] | None = None,
     allow_paid: bool = False,
 ) -> str:
-    """Run a parallel composite recipe: company_dossier, topic_sweep, read_urls, or academic_scan."""
+    """Run a parallel composite recipe: company_dossier, topic_sweep, read_urls, academic_scan, or expert_scan."""
     env = _get_gw().recipe(recipe_name, params or {}, allow_paid=allow_paid)
     if env.ok and env.markdown:
         header = f"[rgw recipe={recipe_name} cost=${env.cost_usd:.4f} citations={len(env.citations)} trust={env.content_trust}]\n"
