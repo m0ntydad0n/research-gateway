@@ -205,20 +205,88 @@ def github_repo_intel(repo: str) -> Envelope:
 def github_search(query: str, sort: str = "stars", limit: int = 10, scope: str = "repositories") -> Envelope:
     t0 = time.monotonic()
     now = utc_now_iso()
+    if not isinstance(query, str) or not query.strip():
+        return Envelope(ok=False, source="github.search", stage="param_error", error="query must be a non-empty string").finalize()
+    if not isinstance(scope, str):
+        return Envelope(ok=False, source="github.search", stage="param_error", error="scope must be repositories, code, or users").finalize()
+    if not isinstance(sort, str):
+        return Envelope(ok=False, source="github.search", stage="param_error", error="sort must be a string").finalize()
+    if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
+        return Envelope(ok=False, source="github.search", stage="param_error", error=f"limit={limit!r} must be a positive integer").finalize()
+
+    q_clean = query.strip()
     sc = (scope or "repositories").strip().lower()
+    if sc not in ("repositories", "code", "users"):
+        return Envelope(
+            ok=False,
+            source="github.search",
+            stage="param_error",
+            error=f"Unsupported scope {scope!r}; expected repositories, code, or users",
+        ).finalize()
+    sort_clean = (sort or "").strip().lower()
+    clamped_limit = min(30, limit)
     try:
+        if sc == "users":
+            user_params: dict[str, Any] = {"q": q_clean, "per_page": clamped_limit}
+            if sort_clean in ("followers", "repositories", "joined"):
+                user_params["sort"] = sort_clean
+            elif sort_clean not in ("", "stars", "updated"):
+                return Envelope(
+                    ok=False,
+                    source="github.search",
+                    stage="param_error",
+                    error=f"Unsupported sort {sort!r} for scope='users'; expected followers, repositories, joined, or default",
+                ).finalize()
+            r = httpx.get(
+                "https://api.github.com/search/users",
+                params=user_params,
+                headers=_gh_headers(),
+                timeout=15.0,
+            )
+            r.raise_for_status()
+            raw = r.json()
+            items, citations, md_lines = [], [], [f"# GitHub Users Search: {q_clean}", ""]
+            for x in (raw.get("items") or [])[:clamped_limit]:
+                login = sanitize_text(str(x.get("login") or ""))[0]
+                utype = sanitize_text(str(x.get("type") or "User"))[0]
+                url = str(x.get("html_url") or "").strip()
+                rec = {
+                    "login": login,
+                    "id": x.get("id"),
+                    "type": utype,
+                    "score": x.get("score"),
+                    "avatar_url": x.get("avatar_url"),
+                    "url": url,
+                }
+                items.append(rec)
+                if url:
+                    citations.append(Citation(url=url, title=f"@{login} ({utype})", fetched_at=now))
+                md_lines.append(f"- @{login} ({utype}) — {url}")
+            if not items:
+                md_lines.append("- No matching GitHub users found.")
+            md = "\n".join(md_lines)
+            return Envelope(
+                ok=True,
+                source="github.search",
+                fetched_at=now,
+                latency_ms=int((time.monotonic() - t0) * 1000),
+                stage="github_users_search",
+                citations=citations,
+                data={"query": q_clean, "scope": "users", "total_count": raw.get("total_count", len(items)), "items": items},
+                markdown=md,
+            ).finalize()
         if sc == "code":
             hdrs = {**_gh_headers(), "Accept": "application/vnd.github.text-match+json"}
             r = httpx.get(
                 "https://api.github.com/search/code",
-                params={"q": query, "per_page": min(30, limit)},
+                params={"q": q_clean, "per_page": clamped_limit},
                 headers=hdrs,
                 timeout=15.0,
             )
             r.raise_for_status()
             raw = r.json()
-            items, citations, md_lines = [], [], [f"# GitHub Code Search: {query}", ""]
-            for x in (raw.get("items") or [])[:limit]:
+            items, citations, md_lines = [], [], [f"# GitHub Code Search: {q_clean}", ""]
+            for x in (raw.get("items") or [])[:clamped_limit]:
                 repo_name = (x.get("repository") or {}).get("full_name") or ""
                 fpath = x.get("path") or ""
                 url = x.get("html_url") or ""
@@ -236,19 +304,19 @@ def github_search(query: str, sort: str = "stars", limit: int = 10, scope: str =
                 latency_ms=int((time.monotonic() - t0) * 1000),
                 stage="github_code_search",
                 citations=citations,
-                data={"query": query, "scope": "code", "total_count": raw.get("total_count", len(items)), "items": items},
+                data={"query": q_clean, "scope": "code", "total_count": raw.get("total_count", len(items)), "items": items},
                 markdown=md,
             ).finalize()
         r = httpx.get(
             "https://api.github.com/search/repositories",
-            params={"q": query, "sort": sort, "per_page": min(30, limit)},
+            params={"q": q_clean, "sort": sort_clean or "stars", "per_page": clamped_limit},
             headers=_gh_headers(),
             timeout=15.0,
         )
         r.raise_for_status()
         raw = r.json()
-        items, citations, md_lines = [], [], [f"# GitHub Search: {query}", ""]
-        for x in (raw.get("items") or [])[:limit]:
+        items, citations, md_lines = [], [], [f"# GitHub Search: {q_clean}", ""]
+        for x in (raw.get("items") or [])[:clamped_limit]:
             desc = sanitize_text(x.get("description") or "")[0][:180]
             rec = {
                 "full_name": x.get("full_name"),
@@ -270,7 +338,7 @@ def github_search(query: str, sort: str = "stars", limit: int = 10, scope: str =
             latency_ms=int((time.monotonic() - t0) * 1000),
             stage="github_api",
             citations=citations,
-            data={"query": query, "scope": "repositories", "total_count": raw.get("total_count", len(items)), "items": items},
+            data={"query": q_clean, "scope": "repositories", "total_count": raw.get("total_count", len(items)), "items": items},
             markdown=md,
         ).finalize()
     except Exception as exc:

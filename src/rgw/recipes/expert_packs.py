@@ -51,7 +51,8 @@ EXPERT_DOMAIN_PACKS: dict[str, dict[str, Any]] = {
             "https://www.nngroup.com/feed/rss/",
             "https://www.smashingmagazine.com/feed/",
         ],
-        "free_adapters": ("reddit", "youtube"),
+        "free_adapters": ("reddit", "youtube", "stackexchange"),
+        "se_site": "ux",
         "serper_primary": "framer.com/@",
     },
     "engineering": {
@@ -80,7 +81,8 @@ EXPERT_DOMAIN_PACKS: dict[str, dict[str, Any]] = {
             "https://lobste.rs/rss",
             "https://newsletter.pragmaticengineer.com/feed",
         ],
-        "free_adapters": ("github", "hn_show", "reddit", "bluesky", "huggingface"),
+        "free_adapters": ("github", "github_users", "hn_show", "stackexchange", "reddit", "bluesky", "huggingface"),
+        "se_site": "stackoverflow",
         "serper_primary": "vercel.com/partners/solution-partners",
     },
     "dataviz": {
@@ -107,7 +109,8 @@ EXPERT_DOMAIN_PACKS: dict[str, dict[str, Any]] = {
             "https://flowingdata.com/feed/",
             "https://pudding.cool/rss.xml",
         ],
-        "free_adapters": ("github", "hn_show", "bluesky", "reddit", "youtube"),
+        "free_adapters": ("github", "github_users", "hn_show", "stackexchange", "bluesky", "reddit", "youtube"),
+        "se_site": "datascience",
         "serper_primary": "flowingdata.com",
     },
     "growth": {
@@ -185,7 +188,8 @@ EXPERT_DOMAIN_PACKS: dict[str, dict[str, Any]] = {
             "https://hackaday.com/feed/",
             "https://woodworking.stackexchange.com/feeds",
         ],
-        "free_adapters": ("reddit", "youtube"),
+        "free_adapters": ("reddit", "youtube", "stackexchange"),
+        "se_site": "diy",
         "serper_primary": "ifixit.com/Guide",
     },
     "general": {

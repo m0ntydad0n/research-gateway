@@ -156,6 +156,9 @@ def test_expert_scan_free_mode_spends_zero_and_uses_live_reddit(tmp_path: pathli
     assert "social.reddit_public" not in called_ids
     assert "social.reddit_search" in called_ids
     assert "github.search" in called_ids
+    assert "qa.stackexchange" in called_ids
+    gh_user_call = next(c for c in calls if c[0] == "github.search" and c[1].get("scope") == "users")
+    assert "type:user" in gh_user_call[1]["query"]
     assert "hn.search" in called_ids
     assert "web.feed_read" in called_ids
     hn_call = next(c for c in calls if c[0] == "hn.search")
@@ -435,7 +438,7 @@ def test_real_gateway_budget_and_serper_fallback_semantics(tmp_path: pathlib.Pat
 
     monkeypatch.setattr(router, "search_exa", fake_exa)
     monkeypatch.setattr(router, "search_serper", fake_serper)
-    for src in ("social.reddit_search", "social.youtube_search"):
+    for src in ("social.reddit_search", "social.youtube_search", "qa.stackexchange"):
         monkeypatch.setitem(ADAPTER_HANDLERS, src, fake_free(src))
 
     # 1. Successful-empty Exa triggers Serper fallback and records real spend under run_id

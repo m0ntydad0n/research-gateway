@@ -48,6 +48,7 @@ PRIMARY_SPEC_SOURCES = {
 
 PRACTITIONER_FORUM_SOURCES = {
     "hn.search",
+    "qa.stackexchange",
     "github.issues_prs",
     "social.reddit_public",
     "social.reddit_search",
@@ -108,6 +109,11 @@ PRACTITIONER_HOSTS = {
     "bsky.app",
     "lobste.rs",
     "stackoverflow.com",
+    "serverfault.com",
+    "superuser.com",
+    "askubuntu.com",
+    "mathoverflow.net",
+    "stackapps.com",
 }
 
 
@@ -134,7 +140,7 @@ def classify_source_tier(source_id: str | None = None, url: str | None = None) -
             if "/issues" in path or "/pull" in path or "/discussions" in path:
                 return "practitioner_forum"
             return "primary_spec"
-        if host in PRACTITIONER_HOSTS or host.endswith(".reddit.com"):
+        if host in PRACTITIONER_HOSTS or host.endswith((".reddit.com", ".stackexchange.com")):
             return "practitioner_forum"
         if host in PRIMARY_SPEC_HOSTS or host.startswith(PRIMARY_SPEC_PREFIXES):
             return "primary_spec"

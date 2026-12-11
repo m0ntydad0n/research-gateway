@@ -56,6 +56,7 @@ from rgw.adapters.tier1.news_social import (
     social_youtube_transcript,
     web_wayback_cdx,
 )
+from rgw.adapters.tier1.qa_stackexchange import qa_stackexchange
 from rgw.adapters.tier1.social_extended import (
     social_reddit_search,
     social_reddit_thread,
@@ -300,10 +301,10 @@ SOURCES: dict[str, SourceSpec] = {
         pack="tech",
         tier="tier1_free",
         provider="github",
-        summary="GitHub repositories or code search ($0)",
+        summary="GitHub repositories, code, or users search ($0)",
         estimated_cost_usd=0.0,
         default_ttl_s=1800,
-        params_schema={"query": "str", "sort": "stars|updated", "limit": "int=10", "scope": "repositories|code"},
+        params_schema={"query": "str", "sort": "stars|updated|followers|repositories|joined", "limit": "int=10", "scope": "repositories|code|users"},
     ),
     "github.issues_prs": SourceSpec(
         id="github.issues_prs",
@@ -320,10 +321,28 @@ SOURCES: dict[str, SourceSpec] = {
         pack="tech",
         tier="tier1_free",
         provider="hn_algolia",
-        summary="Hacker News Algolia story/comment search ($0)",
+        summary="Hacker News Algolia story, Show HN, Ask HN, or comment search ($0)",
         estimated_cost_usd=0.0,
         default_ttl_s=900,
-        params_schema={"query": "str", "limit": "int=10", "tags": "story|comment"},
+        params_schema={"query": "str", "limit": "int=10", "tags": "story|show_hn|ask_hn|comment"},
+    ),
+    "qa.stackexchange": SourceSpec(
+        id="qa.stackexchange",
+        pack="tech",
+        tier="tier1_free",
+        provider="stackexchange",
+        summary="Stack Exchange v2.3 vote-ranked Q&A & tag top answerers across 180+ sites ($0; optional STACKEXCHANGE_KEY)",
+        estimated_cost_usd=0.0,
+        default_ttl_s=1800,
+        params_schema={
+            "site": "str='stackoverflow' (ux|datascience|stats|gis|diy|woodworking|...)",
+            "mode": "questions|top_answerers",
+            "query": "str=''",
+            "tag": "str='' (required for top_answerers)",
+            "period": "all_time|month",
+            "sort": "votes|relevance|activity|creation",
+            "limit": "int=10",
+        },
     ),
     "registry.package": SourceSpec(
         id="registry.package",
@@ -361,10 +380,10 @@ SOURCES: dict[str, SourceSpec] = {
         pack="academic",
         tier="tier1_free",
         provider="openalex",
-        summary="OpenAlex scholarly works + citation counts ($0)",
+        summary="OpenAlex scholarly works or authors + citation counts ($0; optional OPENALEX_API_KEY)",
         estimated_cost_usd=0.0,
         default_ttl_s=86400,
-        params_schema={"query": "str", "limit": "int=8"},
+        params_schema={"query": "str", "limit": "int=8", "entity": "works|authors"},
     ),
     "research.arxiv": SourceSpec(
         id="research.arxiv",
@@ -709,6 +728,7 @@ ADAPTER_HANDLERS: dict[str, Callable[..., Envelope]] = {
     "github.search": github_search,
     "github.issues_prs": github_issues_prs,
     "hn.search": hn_search,
+    "qa.stackexchange": qa_stackexchange,
     "registry.package": registry_package,
     "security.cve_osv_kev": security_cve_osv_kev,
     "ai.huggingface": ai_huggingface,
@@ -831,9 +851,12 @@ def _coerce_kwargs(fn: Callable[..., Any], params: dict[str, Any]) -> dict[str, 
             only = next(iter(types)) if len(types) == 1 else None
             text = v.strip()
             if "int" in types:
-                if text.lstrip("-").isdigit():
-                    coerced[k] = int(text)
-                    continue
+                if text and text.isascii() and (text.isdigit() or (text[0] == "-" and text[1:].isdigit())):
+                    try:
+                        coerced[k] = int(text)
+                        continue
+                    except ValueError:
+                        pass
                 if only == "int":
                     raise ParamError(f"{k}={v!r} is not an integer")
             if "float" in types:
@@ -1320,6 +1343,8 @@ class Gateway:
             "agentapigate": bool(load_env_key("AGENTAPIGATE_API_KEY")),
             "reddit_oauth": bool(load_env_key("REDDIT_CLIENT_ID") and load_env_key("REDDIT_CLIENT_SECRET")),
             "bls": bool(load_env_key("BLS_API_KEY")),
+            "openalex": bool(load_env_key("OPENALEX_API_KEY")),
+            "stackexchange": bool(load_env_key("STACKEXCHANGE_KEY") or load_env_key("STACKEXCHANGE_API_KEY")),
         }
         tier1_count = sum(1 for s in SOURCES.values() if s.tier == "tier1_free")
         tier2_count = sum(1 for s in SOURCES.values() if s.tier == "tier2_paid")

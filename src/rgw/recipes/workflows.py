@@ -388,6 +388,28 @@ def recipe_expert_scan(
                     run_id=run_id,
                 ),
             ))
+        elif adapter_key == "github_users" and normalized_mode in ("practitioners", "both"):
+            user_q = f"{hn_query} type:user"
+            tasks.append((
+                "github_users",
+                lambda q=user_q: gw.call(
+                    "github.search",
+                    {"query": q, "scope": "users", "limit": min(free_limit, 5)},
+                    no_cache=no_cache,
+                    run_id=run_id,
+                ),
+            ))
+        elif adapter_key == "stackexchange" and pack.get("se_site"):
+            se_site = str(pack["se_site"])
+            tasks.append((
+                "stackexchange",
+                lambda s=se_site: gw.call(
+                    "qa.stackexchange",
+                    {"site": s, "mode": "questions", "query": hn_query, "limit": free_limit},
+                    no_cache=no_cache,
+                    run_id=run_id,
+                ),
+            ))
         elif adapter_key == "hn_show":
             tasks.append((
                 "hn_show",

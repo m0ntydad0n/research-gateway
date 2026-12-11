@@ -17,6 +17,7 @@ from typing import Any
 
 import httpx
 
+from rgw.adapters.search_providers import load_env_key
 from rgw.adapters.tier1.company_finance import _is_html_response
 from rgw.core.models import Citation, Envelope, utc_now_iso
 from rgw.core.sanitizer import sanitize_markdown, sanitize_text
@@ -26,29 +27,158 @@ _ACADEMIC_XML_MAX_BYTES = 8 * 1024 * 1024
 _PMID_RE = re.compile(r"^[0-9]{1,12}$")
 _PMCID_RE = re.compile(r"^PMC[0-9]{1,12}$")
 _URL_RE = re.compile(r"https?://[^\s<>\"')\]]+")
+_OPENALEX_ENTITIES = frozenset({"works", "authors"})
 
 
-def research_openalex(query: str, limit: int = 8) -> Envelope:
+def _redact_openalex_key(text: str, api_key: str) -> str:
+    out = re.sub(r"([?&]api_key=)[^&\s\"'<>]+", r"\1***", text)
+    if api_key:
+        out = out.replace(api_key, "***").replace(urllib.parse.quote(api_key, safe=""), "***")
+    return out
+
+
+def research_openalex(query: str, limit: int = 8, entity: str = "works") -> Envelope:
     t0 = time.monotonic()
     now = utc_now_iso()
+    if not isinstance(query, str) or not query.strip():
+        return Envelope(ok=False, source="research.openalex", stage="param_error", error="query must be a non-empty string").finalize()
+    if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
+        return Envelope(ok=False, source="research.openalex", stage="param_error", error=f"limit={limit!r} must be a positive integer").finalize()
+    if not isinstance(entity, str) or entity.strip().lower() not in _OPENALEX_ENTITIES:
+        return Envelope(
+            ok=False,
+            source="research.openalex",
+            stage="param_error",
+            error=f"Unsupported entity {entity!r}; expected 'works' or 'authors'",
+        ).finalize()
+
+    q_clean = query.strip()
+    ent = entity.strip().lower()
+    clamped_limit = min(50, limit)
+    api_key = load_env_key("OPENALEX_API_KEY")
+    params: dict[str, Any] = {"search": q_clean, "per-page": clamped_limit}
+    if api_key:
+        params["api_key"] = api_key
+    endpoint = f"https://api.openalex.org/{ent}"
+
     try:
         r = httpx.get(
-            "https://api.openalex.org/works",
-            params={"search": query, "per-page": limit},  # default order = relevance (best match first)
+            endpoint,
+            params=params,
             headers=UA,
             timeout=15.0,
         )
+        if r.status_code == 429:
+            rem_usd = r.headers.get("x-ratelimit-remaining-usd")
+            lim_usd = r.headers.get("x-ratelimit-limit-usd")
+            retry_after = r.headers.get("retry-after")
+            if not api_key:
+                msg = (
+                    "OpenAlex HTTP 429: shared anonymous IP daily budget ($0.10/day) exhausted. "
+                    "Get a free API key ($1/day) at https://openalex.org/settings/api and set "
+                    "OPENALEX_API_KEY in your environment or RGW_ENV_FILE."
+                )
+            else:
+                msg = (
+                    "OpenAlex HTTP 429: API key daily budget or rate limit reached; "
+                    "retry later or check your OpenAlex quota."
+                )
+            return Envelope(
+                ok=False,
+                source="research.openalex",
+                stage="rate_limited",
+                latency_ms=int((time.monotonic() - t0) * 1000),
+                error=msg,
+                data={
+                    "query": q_clean,
+                    "entity": ent,
+                    "authenticated": bool(api_key),
+                    "status_code": 429,
+                    "ratelimit_remaining_usd": rem_usd,
+                    "ratelimit_limit_usd": lim_usd,
+                    "retry_after": retry_after,
+                },
+            ).finalize()
         r.raise_for_status()
         raw = r.json()
-        works = (raw.get("results") or [])[:limit]
+        results = (raw.get("results") or [])[:clamped_limit]
         total = (raw.get("meta") or {}).get("count")
-        items, citations, md_lines = [], [], [f"# OpenAlex Works: {query}", f"Showing {len(works)} of {total if total is not None else 'unknown'} works (OpenAlex relevance ranking).", ""]
-        for w in works:
+
+        if ent == "authors":
+            items, citations, md_lines = [], [], [
+                f"# OpenAlex Authors: {q_clean}",
+                f"Showing {len(results)} of {total if total is not None else 'unknown'} authors (OpenAlex relevance ranking).",
+                "",
+            ]
+            for a in results:
+                if not isinstance(a, dict):
+                    continue
+                name = sanitize_text(str(a.get("display_name") or ""))[0]
+                oa_id = str(a.get("id") or "").strip()
+                orcid = str(a.get("orcid") or "").strip() or None
+                url = orcid or oa_id
+                works_count = int(a.get("works_count") or 0)
+                cited = int(a.get("cited_by_count") or 0)
+                stats = a.get("summary_stats") if isinstance(a.get("summary_stats"), dict) else {}
+                h_index = stats.get("h_index")
+                insts = [
+                    sanitize_text(str(inst.get("display_name") or ""))[0]
+                    for inst in (a.get("last_known_institutions") or [])[:3]
+                    if isinstance(inst, dict) and inst.get("display_name")
+                ]
+                topics = [
+                    sanitize_text(str(tp.get("display_name") or ""))[0]
+                    for tp in (a.get("topics") or [])[:3]
+                    if isinstance(tp, dict) and tp.get("display_name")
+                ]
+                rec = {
+                    "id": oa_id,
+                    "display_name": name,
+                    "orcid": orcid,
+                    "works_count": works_count,
+                    "cited_by_count": cited,
+                    "h_index": h_index,
+                    "institutions": insts,
+                    "topics": topics,
+                    "url": url,
+                }
+                items.append(rec)
+                h_label = f", h={h_index}" if h_index is not None else ""
+                if url:
+                    snippet = ", ".join(insts[:2] + topics[:2])[:200]
+                    citations.append(
+                        Citation(url=url, title=f"{name} ({cited} citations{h_label})", fetched_at=now, snippet=snippet)
+                    )
+                inst_str = ", ".join(insts) if insts else "Affiliation n/a"
+                topic_str = f" — {', '.join(topics)}" if topics else ""
+                md_lines.append(
+                    f"- {name} ({inst_str} | {works_count} works, {cited} cit.{h_label}){topic_str} | {url}"
+                )
+            if not items:
+                md_lines.append("- No matching OpenAlex authors found.")
+            md = "\n".join(md_lines)
+            return Envelope(
+                ok=True,
+                source="research.openalex",
+                fetched_at=now,
+                latency_ms=int((time.monotonic() - t0) * 1000),
+                stage="openalex_authors",
+                citations=citations,
+                data={"query": q_clean, "entity": "authors", "authenticated": bool(api_key), "count": len(items), "total": total, "items": items},
+                markdown=md,
+            ).finalize()
+
+        items, citations, md_lines = [], [], [
+            f"# OpenAlex Works: {q_clean}",
+            f"Showing {len(results)} of {total if total is not None else 'unknown'} works (OpenAlex relevance ranking).",
+            "",
+        ]
+        for w in results:
             title = sanitize_text(w.get("title") or "")[0]
             year = w.get("publication_year")
             cited = w.get("cited_by_count") or 0
             doi = w.get("doi") or w.get("id") or ""
-            authors = [((a.get("author") or {}).get("display_name") or "") for a in (w.get("authorships") or [])[:4]]
+            authors = [sanitize_text(((a.get("author") or {}).get("display_name") or ""))[0] for a in (w.get("authorships") or [])[:4]]
             items.append({"title": title, "year": year, "cited_by_count": cited, "authors": authors, "doi": doi, "url": doi})
             citations.append(Citation(url=doi, title=f"{title} ({year}, {cited} citations)", fetched_at=now))
             md_lines.append(f"- ({year}, {cited} cit.) {title} — {', '.join(authors)} | {doi}")
@@ -60,11 +190,16 @@ def research_openalex(query: str, limit: int = 8) -> Envelope:
             latency_ms=int((time.monotonic() - t0) * 1000),
             stage="openalex",
             citations=citations,
-            data={"query": query, "count": len(items), "total": total, "items": items},
+            data={"query": q_clean, "entity": "works", "authenticated": bool(api_key), "count": len(items), "total": total, "items": items},
             markdown=md,
         ).finalize()
     except Exception as exc:
-        return Envelope(ok=False, source="research.openalex", latency_ms=int((time.monotonic() - t0) * 1000), error=str(exc)).finalize()
+        return Envelope(
+            ok=False,
+            source="research.openalex",
+            latency_ms=int((time.monotonic() - t0) * 1000),
+            error=_redact_openalex_key(str(exc), api_key),
+        ).finalize()
 
 
 _ARXIV_FIELD_RE = re.compile(r"\b(?:ti|au|abs|co|jr|cat|rn|id|all):", re.I)

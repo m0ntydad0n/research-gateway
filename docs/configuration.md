@@ -15,6 +15,8 @@ Use environment variables or an explicit `RGW_ENV_FILE` for provider keys. Nothi
 - `TWITTERAPI_IO_KEY`: optional metered X research account.
 - `FIRECRAWL_API_KEY`: optional metered extraction fallback.
 - `AGENTAPIGATE_API_KEY`: optional metered generic-provider adapter.
+- `OPENALEX_API_KEY`: optional free OpenAlex key (raises daily budget from shared $0.10/IP to $1/day at `https://openalex.org/settings/api`).
+- `STACKEXCHANGE_KEY`: optional free Stack Exchange app key (raises daily quota from 300/IP to 10,000/day).
 
 `rgw discover` provides each adapter's parameters. `rgw doctor --json` checks local readiness without network access; warnings about unconfigured search do not prevent direct URL reads. `rgw doctor --live` also probes SearXNG. `rgw budget` reports local usage; check provider dashboards separately.
 
