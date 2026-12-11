@@ -279,6 +279,7 @@ def recipe_expert_scan(
     read_top: int = 3,
     limit: int = 8,
     include_feeds: bool = False,
+    include_channels: bool = False,
     serper_fallback: bool = False,
     allow_paid: bool = False,
     no_cache: bool = False,
@@ -303,6 +304,8 @@ def recipe_expert_scan(
         return _expert_param_error(f"limit={limit!r} must be a positive integer")
     if not isinstance(include_feeds, bool):
         return _expert_param_error(f"include_feeds={include_feeds!r} must be a boolean")
+    if not isinstance(include_channels, bool):
+        return _expert_param_error(f"include_channels={include_channels!r} must be a boolean")
     if not isinstance(serper_fallback, bool):
         return _expert_param_error(f"serper_fallback={serper_fallback!r} must be a boolean")
 
@@ -410,6 +413,27 @@ def recipe_expert_scan(
                     run_id=run_id,
                 ),
             ))
+        elif adapter_key == "discourse" and pack.get("discourse_forum"):
+            d_forum = str(pack["discourse_forum"])
+            tasks.append((
+                "discourse",
+                lambda f=d_forum: gw.call(
+                    "forum.discourse",
+                    {"forum": f, "mode": "search", "query": hn_query, "limit": min(free_limit, 4)},
+                    no_cache=no_cache,
+                    run_id=run_id,
+                ),
+            ))
+        elif adapter_key == "podcasts":
+            tasks.append((
+                "podcasts",
+                lambda: gw.call(
+                    "media.podcasts",
+                    {"query": hn_query, "mode": "shows", "limit": min(free_limit, 4)},
+                    no_cache=no_cache,
+                    run_id=run_id,
+                ),
+            ))
         elif adapter_key == "hn_show":
             tasks.append((
                 "hn_show",
@@ -458,6 +482,18 @@ def recipe_expert_scan(
                 lambda u=feed_url: gw.call(
                     "web.feed_read",
                     {"url": u, "limit": 5},
+                    no_cache=no_cache,
+                    run_id=run_id,
+                ),
+            ))
+
+    if include_channels:
+        for idx, handle in enumerate((pack.get("youtube_channels") or [])[:2], 1):
+            tasks.append((
+                f"yt_channel_{idx}",
+                lambda h=handle: gw.call(
+                    "social.youtube_channel",
+                    {"handle": h, "tab": "videos", "limit": 5, "max_pages": 1},
                     no_cache=no_cache,
                     run_id=run_id,
                 ),
@@ -657,6 +693,13 @@ def recipe_expert_scan(
             sections.append(f"- {f_url}")
         sections.append("")
 
+    yt_channels = list(pack.get("youtube_channels") or [])
+    if yt_channels:
+        sections.append("## Recommended $0 Practitioner YouTube Channels (`social.youtube_channel`)")
+        for ch in yt_channels:
+            sections.append(f"- {ch} (https://www.youtube.com/{ch})")
+        sections.append("")
+
     sections.append(
         "Anti-slop check: prefer artifacts with >=2 verifiable signals (live non-staging domain, measured outcomes/constraints, inspectable source/DOM/JSON, peer votes/reviews with Sponsored stripped, cross-platform author provenance)."
     )
@@ -688,6 +731,7 @@ def recipe_expert_scan(
             "excluded_dead_urls": excluded_dead,
             "excluded_invalid_urls": excluded_invalid,
             "recommended_feeds": list(pack["feeds"]),
+            "recommended_youtube_channels": yt_channels,
             "steps": step_meta,
         },
     )

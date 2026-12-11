@@ -21,12 +21,16 @@ PRIMARY_FILING_SOURCES = {
     "sec.full_text_search",
     "kyb.gleif_lei",
     "macro.fred",
+    "macro.global",
+    "finance.regulators",
     "gov.federal_register",
     "gov.ecfr",
     "gov.usaspending",
     "org.nonprofit_990",
     "macro.bls",
     "macro.treasury_fiscal",
+    "health.fda_trials",
+    "gov.census_legal",
 }
 
 SCHOLARLY_SOURCES = {
@@ -34,21 +38,27 @@ SCHOLARLY_SOURCES = {
     "research.arxiv",
     "research.pubmed",
     "research.crossref",
+    "research.wikidata",
+    "books.openlibrary",
 }
 
 PRIMARY_SPEC_SOURCES = {
     "web.docs_scan",
+    "web.google_intel",
     "github.repo_intel",
     "registry.package",
     "security.cve_osv_kev",
     "intel.domain_rdap_dns_ct",
     "jobs.ats_board",
     "ai.huggingface",
+    "market.quotes",
 }
 
 PRACTITIONER_FORUM_SOURCES = {
     "hn.search",
     "qa.stackexchange",
+    "forum.discourse",
+    "media.podcasts",
     "github.issues_prs",
     "social.reddit_public",
     "social.reddit_search",

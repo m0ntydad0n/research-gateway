@@ -21,7 +21,8 @@ BODY_RETRIEVAL_SOURCES = {"web.read"}
 # Listings of other documents (search results, feeds, aggregators, recipes that combine them):
 # an entry first known from one of these was seen as a title/snippet, not read.
 LISTING_SOURCES = {
-    "news.gdelt", "hn.search", "qa.stackexchange", "web.feed_read", "github.search", "social.bluesky",
+    "news.gdelt", "hn.search", "qa.stackexchange", "forum.discourse", "media.podcasts",
+    "books.openlibrary", "web.feed_read", "github.search", "social.bluesky",
     "social.reddit_public", "social.reddit_search", "social.youtube_search",
 }
 

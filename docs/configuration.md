@@ -17,6 +17,11 @@ Use environment variables or an explicit `RGW_ENV_FILE` for provider keys. Nothi
 - `AGENTAPIGATE_API_KEY`: optional metered generic-provider adapter.
 - `OPENALEX_API_KEY`: optional free OpenAlex key (raises daily budget from shared $0.10/IP to $1/day at `https://openalex.org/settings/api`).
 - `STACKEXCHANGE_KEY`: optional free Stack Exchange app key (raises daily quota from 300/IP to 10,000/day).
+- `SCHWAB_TOKEN_FILE` (and optional `SCHWAB_APP_FILE`): optional path to a private (`chmod 600`) Schwab OAuth token JSON file for read-only `/marketdata/v1/*` calls in `market.quotes` (uses exclusive `.lock` refresh semantics; zero trader/account/order routes).
+- `FINNHUB_API_KEY`, `FMP_API_KEY`: optional free market-data keys for `market.quotes`.
+- `GOOGLE_API_KEY`: optional free Google Cloud API key for `web.google_intel` (CrUX, Fact Check, Knowledge Graph, and higher PageSpeed/Books quota).
+- `CENSUS_API_KEY`, `COURTLISTENER_API_KEY`, `UK_COMPANIES_HOUSE_API_KEY`: optional free keys for `gov.census_legal`.
+- `COINGECKO_API_KEY`, `OPENFIGI_API_KEY`, `OPENFDA_API_KEY`: optional free keys that raise rate limits on their respective adapters.
 
 `rgw discover` provides each adapter's parameters. `rgw doctor --json` checks local readiness without network access; warnings about unconfigured search do not prevent direct URL reads. `rgw doctor --live` also probes SearXNG. `rgw budget` reports local usage; check provider dashboards separately.
 

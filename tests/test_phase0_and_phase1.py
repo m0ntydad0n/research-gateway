@@ -21,7 +21,7 @@ from rgw.extract.pipeline import extract_url
 
 
 def test_catalog_count_and_wiring():
-    assert len(SOURCES) == 51
+    assert len(SOURCES) == 62
     for sid in SOURCES:
         if sid == "web.read" or sid.startswith("search."):
             continue

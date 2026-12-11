@@ -26,6 +26,10 @@ from rgw.adapters.tier1.academic import (
     research_pubmed,
     research_wikipedia,
 )
+from rgw.adapters.tier1.community_media import (
+    forum_discourse,
+    media_podcasts,
+)
 from rgw.adapters.tier1.company_finance import (
     jobs_ats_board,
     kyb_gleif_lei,
@@ -39,6 +43,12 @@ from rgw.adapters.tier1.feeds_ai import (
     ai_huggingface,
     web_feed_read,
 )
+from rgw.adapters.tier1.finance_macro import (
+    crypto_coingecko,
+    finance_regulators,
+    macro_global,
+    market_quotes,
+)
 from rgw.adapters.tier1.gov_public import (
     gov_ecfr,
     gov_federal_register,
@@ -46,6 +56,15 @@ from rgw.adapters.tier1.gov_public import (
     macro_bls,
     macro_treasury_fiscal,
     org_nonprofit_990,
+)
+from rgw.adapters.tier1.health_legal import (
+    gov_census_legal,
+    health_fda_trials,
+)
+from rgw.adapters.tier1.knowledge_google import (
+    books_openlibrary,
+    research_wikidata,
+    web_google_intel,
 )
 from rgw.adapters.tier1.news_social import (
     crypto_defillama,
@@ -199,7 +218,23 @@ SOURCES: dict[str, SourceSpec] = {
         default_ttl_s=1800,
         params_schema={"url": "str", "limit": "int=15", "discover": "bool=True"},
     ),
-    # --- Pack: company (7, Tier 1 $0) ---
+    "web.google_intel": SourceSpec(
+        id="web.google_intel",
+        pack="web",
+        tier="tier1_free",
+        provider="google_apis",
+        summary="Google APIs: PageSpeed Insights, CrUX Core Web Vitals, Fact Check, Knowledge Graph, Books ($0; optional GOOGLE_API_KEY)",
+        estimated_cost_usd=0.0,
+        default_ttl_s=3600,
+        params_schema={
+            "mode": "pagespeed|crux|factcheck|kg|books",
+            "url": "str='' (required for pagespeed/crux)",
+            "query": "str='' (required for factcheck/kg/books)",
+            "strategy": "mobile|desktop",
+            "limit": "int=8",
+        },
+    ),
+    # --- Pack: company (9, Tier 1 $0) ---
     "sec.company_filings": SourceSpec(
         id="sec.company_filings",
         pack="company",
@@ -275,7 +310,43 @@ SOURCES: dict[str, SourceSpec] = {
         default_ttl_s=3600,
         params_schema={"ats": "greenhouse|lever|ashby|smartrecruiters", "board_slug": "str", "query": "str|None", "limit": "int=25", "offset": "int=0"},
     ),
-    # --- Pack: tech (8, Tier 1 $0) ---
+    "finance.regulators": SourceSpec(
+        id="finance.regulators",
+        pack="company",
+        tier="tier1_free",
+        provider="finance_regulators",
+        summary="U.S. financial & market regulator data: FDIC BankFind/Call Reports, CFPB complaints, CFTC COT, FINRA OTC, OpenFIGI ($0 no-key)",
+        estimated_cost_usd=0.0,
+        default_ttl_s=3600,
+        params_schema={
+            "dataset": "fdic_institutions|fdic_financials|cfpb_complaints|cftc_cot|finra_otc|openfigi",
+            "query": "str=''",
+            "cert": "str='' (FDIC CERT)",
+            "symbol": "str=''",
+            "state": "str='' (2-letter US state)",
+            "limit": "int=10",
+        },
+    ),
+    "market.quotes": SourceSpec(
+        id="market.quotes",
+        pack="company",
+        tier="tier1_free",
+        provider="market_data",
+        summary="Read-only stock/ETF quotes, OHLCV history, fundamentals & options via Schwab Market Data OAuth, Finnhub, or FMP ($0 with user creds)",
+        estimated_cost_usd=0.0,
+        default_ttl_s=60,
+        params_schema={
+            "symbols": "str (ticker or comma-separated tickers)",
+            "mode": "quote|history|fundamentals|options",
+            "provider": "auto|schwab|finnhub|fmp",
+            "period_type": "day|month|year|ytd",
+            "period": "int=1",
+            "frequency_type": "minute|daily|weekly|monthly",
+            "frequency": "int=1",
+            "limit": "int=20",
+        },
+    ),
+    # --- Pack: tech (10, Tier 1 $0) ---
     "intel.domain_rdap_dns_ct": SourceSpec(
         id="intel.domain_rdap_dns_ct",
         pack="tech",
@@ -374,7 +445,23 @@ SOURCES: dict[str, SourceSpec] = {
         default_ttl_s=3600,
         params_schema={"query": "str", "kind": "models|datasets|spaces|papers", "limit": "int=10", "sort": "downloads|likes|lastModified"},
     ),
-    # --- Pack: academic (5, Tier 1 $0) ---
+    "forum.discourse": SourceSpec(
+        id="forum.discourse",
+        pack="tech",
+        tier="tier1_free",
+        provider="discourse",
+        summary="SSRF-hardened generic Discourse practitioner forum search, thread reader & latest topics across any public Discourse host ($0 no-key)",
+        estimated_cost_usd=0.0,
+        default_ttl_s=1800,
+        params_schema={
+            "forum": "str=rust (preset: rust|python|pytorch|openai|huggingface|cloudflare|homeassistant|obsidian|kubernetes|blender|julia|grafana|discourse or hostname)",
+            "mode": "search|topic|latest",
+            "query": "str=''",
+            "topic_id": "int|None",
+            "limit": "int=10",
+        },
+    ),
+    # --- Pack: academic (7, Tier 1 $0) ---
     "research.openalex": SourceSpec(
         id="research.openalex",
         pack="academic",
@@ -425,7 +512,27 @@ SOURCES: dict[str, SourceSpec] = {
         default_ttl_s=86400,
         params_schema={"topic": "str"},
     ),
-    # --- Pack: news (12, Tier 1 $0) ---
+    "research.wikidata": SourceSpec(
+        id="research.wikidata",
+        pack="academic",
+        tier="tier1_free",
+        provider="wikidata",
+        summary="Wikidata structured knowledge graph search & entity claims/IDs (LEI, CIK, ticker, ORCID, GitHub, official URL) ($0 no-key)",
+        estimated_cost_usd=0.0,
+        default_ttl_s=86400,
+        params_schema={"query": "str=''", "mode": "search|entity", "qid": "str='' (e.g. Q7624104)", "limit": "int=8"},
+    ),
+    "books.openlibrary": SourceSpec(
+        id="books.openlibrary",
+        pack="academic",
+        tier="tier1_free",
+        provider="openlibrary",
+        summary="Open Library public book & author catalog search for canonical domain literature ($0 no-key)",
+        estimated_cost_usd=0.0,
+        default_ttl_s=86400,
+        params_schema={"query": "str", "mode": "search|authors", "limit": "int=10"},
+    ),
+    # --- Pack: news (14, Tier 1 $0) ---
     "web.wayback_cdx": SourceSpec(
         id="web.wayback_cdx",
         pack="news",
@@ -546,7 +653,27 @@ SOURCES: dict[str, SourceSpec] = {
         default_ttl_s=600,
         params_schema={"query": "str", "limit": "int=10"},
     ),
-    # --- Pack: gov (6, Tier 1 $0 no-key Government, Regulatory, Nonprofit & Macro) ---
+    "crypto.coingecko": SourceSpec(
+        id="crypto.coingecko",
+        pack="news",
+        tier="tier1_free",
+        provider="coingecko",
+        summary="CoinGecko spot crypto prices, 24h change, market cap & coin search ($0; optional COINGECKO_API_KEY)",
+        estimated_cost_usd=0.0,
+        default_ttl_s=300,
+        params_schema={"query": "str=bitcoin,ethereum (comma-separated coin IDs, 'top', or search term)", "mode": "markets|search", "vs_currency": "str=usd", "limit": "int=10"},
+    ),
+    "media.podcasts": SourceSpec(
+        id="media.podcasts",
+        pack="news",
+        tier="tier1_free",
+        provider="itunes_podcasts",
+        summary="Apple iTunes Podcast show & episode discovery returning direct RSS feedUrl values for web.feed_read ($0 no-key)",
+        estimated_cost_usd=0.0,
+        default_ttl_s=3600,
+        params_schema={"query": "str", "mode": "shows|episodes", "limit": "int=10"},
+    ),
+    # --- Pack: gov (9, Tier 1 $0 Government, Regulatory, Macro, Health & Legal) ---
     "gov.federal_register": SourceSpec(
         id="gov.federal_register",
         pack="gov",
@@ -659,6 +786,58 @@ SOURCES: dict[str, SourceSpec] = {
             "limit": "int=10",
         },
     ),
+    "macro.global": SourceSpec(
+        id="macro.global",
+        pack="gov",
+        tier="tier1_free",
+        provider="macro_global",
+        summary="Global macroeconomic & FX primary data: World Bank v2, IMF DataMapper, ECB/BIS/OECD SDMX, Frankfurter FX ($0 no-key)",
+        estimated_cost_usd=0.0,
+        default_ttl_s=21600,
+        params_schema={
+            "provider": "worldbank|imf|ecb|bis|oecd|fx",
+            "indicator": "str=gdp (preset or raw indicator/SDMX series)",
+            "country": "str=USA (ISO3 for worldbank/imf)",
+            "start_year": "int|None",
+            "end_year": "int|None",
+            "base": "str=USD (for fx)",
+            "symbols": "str='' (comma-separated 3-letter currencies for fx)",
+            "limit": "int=12",
+        },
+    ),
+    "health.fda_trials": SourceSpec(
+        id="health.fda_trials",
+        pack="gov",
+        tier="tier1_free",
+        provider="fda_clinicaltrials",
+        summary="ClinicalTrials.gov API v2 studies & openFDA drug recalls, adverse events, and labels ($0 no-key)",
+        estimated_cost_usd=0.0,
+        default_ttl_s=3600,
+        params_schema={
+            "query": "str=''",
+            "dataset": "clinical_trials|openfda_recalls|openfda_events|openfda_labels",
+            "status": "str='' (e.g. RECRUITING|COMPLETED)",
+            "limit": "int=10",
+        },
+    ),
+    "gov.census_legal": SourceSpec(
+        id="gov.census_legal",
+        pack="gov",
+        tier="tier1_free",
+        provider="census_legal",
+        summary="U.S. Census Bureau ACS, CourtListener v4 case law/dockets, and UK Companies House registry ($0 with optional free keys)",
+        estimated_cost_usd=0.0,
+        default_ttl_s=21600,
+        params_schema={
+            "dataset": "courtlistener|census_acs|uk_companies_house",
+            "query": "str=''",
+            "year": "int=2023",
+            "variables": "str=NAME,B19013_001E",
+            "geography": "str=state:*",
+            "acs": "acs5|acs1",
+            "limit": "int=10",
+        },
+    ),
     # --- Pack: x (4, Tier 2 Paid via TwitterAPI.io) ---
     "x.tweet.search": SourceSpec(
         id="x.tweet.search",
@@ -755,6 +934,17 @@ ADAPTER_HANDLERS: dict[str, Callable[..., Envelope]] = {
     "org.nonprofit_990": org_nonprofit_990,
     "macro.bls": macro_bls,
     "macro.treasury_fiscal": macro_treasury_fiscal,
+    "macro.global": macro_global,
+    "finance.regulators": finance_regulators,
+    "market.quotes": market_quotes,
+    "crypto.coingecko": crypto_coingecko,
+    "forum.discourse": forum_discourse,
+    "media.podcasts": media_podcasts,
+    "research.wikidata": research_wikidata,
+    "books.openlibrary": books_openlibrary,
+    "web.google_intel": web_google_intel,
+    "health.fda_trials": health_fda_trials,
+    "gov.census_legal": gov_census_legal,
     "x.tweet.search": x_tweet_search,
     "x.user.info": x_user_info,
     "x.tweet.thread": x_tweet_thread,
@@ -788,7 +978,7 @@ RECIPES: dict[str, dict[str, Any]] = {
         "params_schema": {"query": "str", "limit": "int=5"},
     },
     "expert_scan": {
-        "summary": "Human-expert & practitioner inspiration scan: personal sites, certified partner/teardown domain packs, $0 deep reads & visual_handoff",
+        "summary": "Human-expert & practitioner inspiration scan: personal sites, certified partner/teardown domain packs, Discourse forums, podcasts, YouTube channels, $0 deep reads & visual_handoff",
         "params_schema": {
             "topic": "str",
             "domain": "auto|design|engineering|dataviz|growth|product|trades|general",
@@ -796,6 +986,7 @@ RECIPES: dict[str, dict[str, Any]] = {
             "read_top": "int=3",
             "limit": "int=8",
             "include_feeds": "bool=False",
+            "include_channels": "bool=False",
             "serper_fallback": "bool=False",
         },
     },
@@ -1334,6 +1525,7 @@ class Gateway:
 
     def doctor(self) -> dict[str, Any]:
         searx_env = self.search("example", provider="searxng", limit=1, no_cache=True)
+        schwab_tok_file = load_env_key("SCHWAB_TOKEN_FILE")
         keys_present = {
             "exa": bool(load_env_key("EXA_API_KEY")),
             "brave": bool(load_env_key("BRAVE_API_KEY")),
@@ -1345,6 +1537,13 @@ class Gateway:
             "bls": bool(load_env_key("BLS_API_KEY")),
             "openalex": bool(load_env_key("OPENALEX_API_KEY")),
             "stackexchange": bool(load_env_key("STACKEXCHANGE_KEY") or load_env_key("STACKEXCHANGE_API_KEY")),
+            "schwab_market_data": bool(schwab_tok_file and pathlib.Path(schwab_tok_file).expanduser().is_file()),
+            "finnhub": bool(load_env_key("FINNHUB_API_KEY")),
+            "fmp": bool(load_env_key("FMP_API_KEY")),
+            "google_api": bool(load_env_key("GOOGLE_API_KEY")),
+            "census": bool(load_env_key("CENSUS_API_KEY")),
+            "courtlistener": bool(load_env_key("COURTLISTENER_API_KEY")),
+            "uk_companies_house": bool(load_env_key("UK_COMPANIES_HOUSE_API_KEY")),
         }
         tier1_count = sum(1 for s in SOURCES.values() if s.tier == "tier1_free")
         tier2_count = sum(1 for s in SOURCES.values() if s.tier == "tier2_paid")
