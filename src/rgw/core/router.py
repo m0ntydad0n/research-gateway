@@ -43,6 +43,12 @@ from rgw.adapters.tier1.feeds_ai import (
     ai_huggingface,
     web_feed_read,
 )
+from rgw.adapters.tier1.free_academia_ext import (
+    gov_nsf_awards,
+    research_datacite,
+    research_preprints,
+    research_tech_reports,
+)
 from rgw.adapters.tier1.finance_macro import (
     crypto_coingecko,
     finance_regulators,
@@ -447,10 +453,10 @@ SOURCES: dict[str, SourceSpec] = {
         pack="tech",
         tier="tier1_free",
         provider="huggingface",
-        summary="Hugging Face Hub models, datasets, spaces, and daily papers metadata ($0)",
+        summary="Hugging Face Hub models, datasets, spaces, daily papers, and revision-pinned README card license checks ($0)",
         estimated_cost_usd=0.0,
         default_ttl_s=3600,
-        params_schema={"query": "str", "kind": "models|datasets|spaces|papers", "limit": "int=10", "sort": "downloads|likes|lastModified"},
+        params_schema={"query": "str=''", "kind": "models|datasets|spaces|papers", "limit": "int=10", "sort": "downloads|likes|lastModified", "repo_id": "str|None", "revision": "str|None"},
     ),
     "forum.discourse": SourceSpec(
         id="forum.discourse",
@@ -538,6 +544,36 @@ SOURCES: dict[str, SourceSpec] = {
         estimated_cost_usd=0.0,
         default_ttl_s=86400,
         params_schema={"query": "str", "mode": "search|authors", "limit": "int=10"},
+    ),
+    "research.datacite": SourceSpec(
+        id="research.datacite",
+        pack="academic",
+        tier="tier1_free",
+        provider="datacite",
+        summary="DataCite exact DOI & dataset search preserving typed relatedIdentifiers (IsCitedBy), rights, and repository download gates ($0)",
+        estimated_cost_usd=0.0,
+        default_ttl_s=86400,
+        params_schema={"doi": "str|None", "query": "str=''", "resource_type": "str='dataset'", "limit": "int=5"},
+    ),
+    "research.tech_reports": SourceSpec(
+        id="research.tech_reports",
+        pack="academic",
+        tier="tier1_free",
+        provider="osti_ntrs",
+        summary="DOE OSTI.gov & NASA NTRS technical reports with DOE contract dedup, report-vs-slides separation, missing-file & OCR flags ($0)",
+        estimated_cost_usd=0.0,
+        default_ttl_s=86400,
+        params_schema={"provider": "osti|ntrs", "query": "str=''", "osti_id": "str|None", "limit": "int=5"},
+    ),
+    "research.preprints": SourceSpec(
+        id="research.preprints",
+        pack="academic",
+        tier="tier1_free",
+        provider="osf_hal",
+        summary="OSF Preprints (SocArXiv/PsyArXiv/MetaArXiv/EarthArXiv) & HAL open archive with primary_file/fileMain_s, withdrawal & deposit-vs-CC flags ($0)",
+        estimated_cost_usd=0.0,
+        default_ttl_s=21600,
+        params_schema={"provider": "osf|hal", "osf_provider": "str='socarxiv'", "query": "str=''", "limit": "int=5"},
     ),
     # --- Pack: news (14, Tier 1 $0) ---
     "web.wayback_cdx": SourceSpec(
@@ -845,6 +881,16 @@ SOURCES: dict[str, SourceSpec] = {
             "limit": "int=10",
         },
     ),
+    "gov.nsf_awards": SourceSpec(
+        id="gov.nsf_awards",
+        pack="gov",
+        tier="tier1_free",
+        provider="nsf_awards",
+        summary="NSF Awards exact lookup + USAspending FAIN & UEI crosswalk with future-period no-spending guard ($0 no-key)",
+        estimated_cost_usd=0.0,
+        default_ttl_s=86400,
+        params_schema={"award_id": "str", "usaspending_generated_id": "str|None", "verify_usaspending": "bool=True"},
+    ),
     # --- Pack: x (4, Tier 2 Paid via TwitterAPI.io) ---
     "x.tweet.search": SourceSpec(
         id="x.tweet.search",
@@ -949,9 +995,13 @@ ADAPTER_HANDLERS: dict[str, Callable[..., Envelope]] = {
     "media.podcasts": media_podcasts,
     "research.wikidata": research_wikidata,
     "books.openlibrary": books_openlibrary,
+    "research.datacite": research_datacite,
+    "research.tech_reports": research_tech_reports,
+    "research.preprints": research_preprints,
     "web.google_intel": web_google_intel,
     "health.fda_trials": health_fda_trials,
     "gov.census_legal": gov_census_legal,
+    "gov.nsf_awards": gov_nsf_awards,
     "x.tweet.search": x_tweet_search,
     "x.user.info": x_user_info,
     "x.tweet.thread": x_tweet_thread,

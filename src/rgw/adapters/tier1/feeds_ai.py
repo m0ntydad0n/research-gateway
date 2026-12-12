@@ -195,19 +195,47 @@ def web_feed_read(url: str, limit: int = 15, discover: bool = True) -> Envelope:
 
 
 def ai_huggingface(
-    query: str,
+    query: str = "",
     kind: str = "models",
     limit: int = 10,
     sort: str = "downloads",
+    repo_id: str | None = None,
+    revision: str | None = None,
     *,
     client: httpx.Client | None = None,
 ) -> Envelope:
-    """Search Hugging Face Hub public API for models, datasets, spaces, or daily papers ($0, no key)."""
+    """Search Hugging Face Hub or inspect a revision-pinned dataset/model card ($0, no key)."""
     t0 = time.monotonic()
     now = utc_now_iso()
     k = (kind or "models").strip().lower()
     capped = min(max(int(limit or 10), 1), 30)
-    q = query.strip()
+    q = (query or "").strip()
+    if repo_id and repo_id.strip():
+        from rgw.fusion.prototypes import fetch_hf_revision_card
+        try:
+            card = fetch_hf_revision_card(repo_id.strip(), kind=k if k in ("datasets", "models") else "datasets", revision=revision)
+            if not card.get("ok"):
+                return Envelope(ok=False, source="ai.huggingface", fetched_at=now, latency_ms=int((time.monotonic() - t0) * 1000), stage="huggingface_card", error=card.get("error") or "HF card lookup failed").finalize()
+            cits = [Citation(url=card["api_url"], title=f"HF {card['kind']}: {card['repo_id']}", fetched_at=now)]
+            if card.get("card_url"):
+                cits.append(Citation(url=card["card_url"], title=f"README @ {card['revision_sha'][:10]}", fetched_at=now))
+            md = "\n".join([
+                f"# Hugging Face Card: {card['repo_id']} ({card['kind']})",
+                f"- Revision SHA: `{card['revision_sha']}` | Gated: {card['gated']}",
+                f"- Licenses: effective=`{card['effective_license']}` (source={card['license_source']}, quarantined={card['license_quarantined']}) | api=`{card['api_license']}` | card_frontmatter=`{card['card_frontmatter_license']}`",
+            ])
+            return Envelope(
+                ok=True,
+                source="ai.huggingface",
+                fetched_at=now,
+                latency_ms=int((time.monotonic() - t0) * 1000),
+                stage="huggingface_revision_card",
+                citations=cits,
+                data=card,
+                markdown=md,
+            ).finalize()
+        except Exception as exc:
+            return Envelope(ok=False, source="ai.huggingface", fetched_at=now, latency_ms=int((time.monotonic() - t0) * 1000), stage="huggingface_revision_card", error=str(exc)).finalize()
     try:
         c = client or httpx.Client(timeout=15.0)
         try:

@@ -31,6 +31,7 @@ PRIMARY_FILING_SOURCES = {
     "macro.treasury_fiscal",
     "health.fda_trials",
     "gov.census_legal",
+    "gov.nsf_awards",
 }
 
 SCHOLARLY_SOURCES = {
@@ -40,6 +41,9 @@ SCHOLARLY_SOURCES = {
     "research.crossref",
     "research.wikidata",
     "books.openlibrary",
+    "research.datacite",
+    "research.tech_reports",
+    "research.preprints",
 }
 
 PRIMARY_SPEC_SOURCES = {

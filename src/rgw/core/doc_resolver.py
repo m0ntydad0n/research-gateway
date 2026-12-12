@@ -408,6 +408,17 @@ def resolve_free_academic_work(
                 "is_pdf": False,
             })
         candidates.extend(_rank_candidate_locations(oa_work, cr_work))
+        # DOE OSTI DOI (10.2172/<id>): recover direct OSTI fulltext URL for uncovered technical reports
+        if doi_norm and doi_norm.lower().startswith("10.2172/"):
+            osti_num = doi_norm.split("/", 1)[1].strip()
+            if osti_num.isdigit():
+                candidates.append({
+                    "url": f"https://www.osti.gov/servlets/purl/{osti_num}",
+                    "source": "osti_purl_fulltext",
+                    "version": "publishedVersion",
+                    "license_hint": None,
+                    "is_pdf": True,
+                })
         if url:
             candidates.append({"url": url, "source": "caller_url", "version": "unknown", "license_hint": None, "is_pdf": url.lower().endswith(".pdf")})
 

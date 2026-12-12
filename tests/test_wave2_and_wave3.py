@@ -28,14 +28,14 @@ from rgw.server.mcp_server import describe_source, discover_sources, mcp
 
 def test_catalog_and_discovery(tmp_path: pathlib.Path):
     gw = Gateway(state_dir=tmp_path, daemon_url="")
-    assert len(SOURCES) == 62
+    assert len(SOURCES) == 66
     assert len(RECIPES) == 8
     assert len(gw.discover(pack="web")) == 8
     assert len(gw.discover(pack="company")) == 9
     assert len(gw.discover(pack="tech")) == 10
-    assert len(gw.discover(pack="academic")) == 7
+    assert len(gw.discover(pack="academic")) == 10
     assert len(gw.discover(pack="news")) == 14
-    assert len(gw.discover(pack="gov")) == 9
+    assert len(gw.discover(pack="gov")) == 10
     assert len(gw.discover(pack="x")) == 4
     assert any(s.id == "sec.company_filings" for s in gw.discover(query="edgar"))
     assert any(s.id == "web.docs_scan" for s in gw.discover(query="llms.txt"))
@@ -175,7 +175,7 @@ def test_fastmcp_4_tools_under_800_tokens():
 
     # Also verify direct tool invocation returns valid JSON
     disc = json.loads(discover_sources(pack="academic"))
-    assert disc["count"] == 7
+    assert disc["count"] == 10
     desc = json.loads(describe_source("sec.company_filings"))
     assert desc["quote"]["estimated_cost_usd"] == 0.0
 

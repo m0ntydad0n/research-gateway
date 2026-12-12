@@ -362,7 +362,7 @@ def test_doctor_reports_openalex_and_stackexchange_keys(tmp_path: pathlib.Path, 
     doc = gw.doctor()
     assert doc["configured_keys"]["openalex"] is True
     assert doc["configured_keys"]["stackexchange"] is True
-    assert doc["sources_registered"]["total"] == 62
+    assert doc["sources_registered"]["total"] == 66
 
 
 def test_gateway_int_coercion_rejects_malformed_numeric_strings(tmp_path: pathlib.Path):

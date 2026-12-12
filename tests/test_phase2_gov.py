@@ -24,9 +24,10 @@ def test_gov_pack_registration_and_primary_filing_tiers(tmp_path: pathlib.Path):
         "macro.global",
         "health.fda_trials",
         "gov.census_legal",
+        "gov.nsf_awards",
     }
     assert gov_sources == expected
-    assert len(SOURCES) == 62
+    assert len(SOURCES) == 66
     for sid in expected:
         assert SOURCES[sid].tier == "tier1_free"
         assert SOURCES[sid].estimated_cost_usd == 0.0

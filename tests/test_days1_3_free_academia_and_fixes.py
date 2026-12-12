@@ -381,7 +381,7 @@ def test_fix4_doc_resolver_host_policy_and_layer_separation(monkeypatch: pytest.
 def test_fix5_route_dispositions_account_for_all_62_and_reject_unknown_cost(tmp_path: pathlib.Path):
     gw = Gateway(state_dir=tmp_path, daemon_url="")
     rows = gw.route_dispositions(allow_paid=False)
-    assert len(rows) == len(SOURCES) == 62
+    assert len(rows) == len(SOURCES) == 66
     by_id = {r["id"]: r for r in rows}
     assert by_id["search.exa"]["disposition"] == "paid_disabled"
     assert by_id["research.crossref"]["disposition"] == "eligible"

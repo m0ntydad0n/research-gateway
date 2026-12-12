@@ -185,3 +185,39 @@ def test_day7_benchmark_gates_manifest_rollback_and_study_freeze(tmp_path: pathl
     )
     assert freeze_path.is_file() and len(proto["protocol_sha256"]) == 64
     assert abs(proto["test_family"]["by_rank1_threshold"] - 3.97e-7) < 2e-8
+
+
+def test_wired_day6_adapters_registered_and_invokable(monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path):
+    from rgw.core.router import ADAPTER_HANDLERS, SOURCES
+
+    for sid in ("research.datacite", "research.tech_reports", "research.preprints", "gov.nsf_awards"):
+        assert sid in SOURCES and sid in ADAPTER_HANDLERS
+        assert SOURCES[sid].tier == "tier1_free" and SOURCES[sid].estimated_cost_usd == 0.0
+
+    def fake_fetch(url: str, **kw):
+        if "api.datacite.org" in url:
+            return _fake_resp(url, json_body={"data": {"attributes": {"doi": "10.5061/dryad.hx3ffbgjj", "titles": [{"title": "Dryad"}], "types": {"resourceTypeGeneral": "Dataset"}, "url": "https://datadryad.org/x", "rightsList": [], "relatedIdentifiers": [{"relationType": "IsCitedBy", "relatedIdentifier": "10.1111/gcb.16608"}]}}})
+        if "osti.gov" in url:
+            return _fake_resp(url, json_body=[{"osti_id": "3630799", "doi": "10.2172/3630799", "title": "Grid", "product_type": "Technical Report", "doe_contract_number": "AC05-76RL01830", "links": [{"rel": "fulltext", "href": "https://www.osti.gov/servlets/purl/3630799"}]}])
+        if "archives-ouvertes.fr" in url:
+            return _fake_resp(url, json_body={"response": {"docs": [{"halId_s": "hal-1", "title_s": ["PV"], "fileMain_s": "https://hal.science/hal-1/document", "licence_s": None}]}})
+        if "api.nsf.gov" in url:
+            return _fake_resp(url, json_body={"response": {"award": [{"id": "2611922", "ueiNumber": "NTLHJXM55KZ6", "awardeeName": "ASU", "startDate": "01/01/2027"}]}})
+        if "api.usaspending.gov" in url:
+            return _fake_resp(url, json_body={"fain": "2611922", "recipient": {"recipient_uei": "NTLHJXM55KZ6", "recipient_name": "ASU"}, "period_of_performance": {"start_date": "2027-01-01"}})
+        if "huggingface.co/api/datasets/rajpurkar/squad" in url:
+            return _fake_resp(url, json_body={"sha": "7b6d24", "gated": False, "tags": [], "cardData": {}})
+        if "/raw/7b6d24/README.md" in url:
+            return _fake_resp(url, text="---\nlicense: cc-by-sa-4.0\n---\n")
+        raise AssertionError(url)
+
+    monkeypatch.setattr("rgw.fusion.prototypes.safe_fetch", fake_fetch)
+    gw = Gateway(state_dir=tmp_path, daemon_url="")
+    assert gw.call("research.datacite", {"doi": "10.5061/dryad.hx3ffbgjj"}, no_cache=True).ok
+    assert gw.call("research.tech_reports", {"provider": "osti", "osti_id": "3630799"}, no_cache=True).ok
+    assert gw.call("research.preprints", {"provider": "hal", "query": "pv"}, no_cache=True).ok
+    nsf = gw.call("gov.nsf_awards", {"award_id": "2611922"}, no_cache=True)
+    assert nsf.ok and nsf.data["fain_match"] is True and nsf.data["future_spending_inferred"] is False
+    hf = gw.call("ai.huggingface", {"kind": "datasets", "repo_id": "rajpurkar/squad", "revision": "7b6d24"}, no_cache=True)
+    assert hf.ok and hf.data["effective_license"] == "cc-by-sa-4.0"
+
