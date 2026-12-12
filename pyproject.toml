@@ -33,6 +33,9 @@ dev = [
 scrapling = [
     "scrapling>=0.3.0",
 ]
+fusion = [
+    "duckdb>=1.1.0",
+]
 
 [project.scripts]
 rgw = "rgw.cli:main"

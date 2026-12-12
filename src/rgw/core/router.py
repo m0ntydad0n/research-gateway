@@ -108,6 +108,11 @@ from rgw.core.ledger_bridge import register_envelope_to_ledger, resolve_rgw_ledg
 from rgw.core.models import Envelope, Quote, SourceSpec, estimate_tokens
 from rgw.core.source_tiers import annotate_envelope_tiers
 from rgw.extract.pipeline import extract_url
+from rgw.fusion.dossiers import (
+    run_grant_exception_dossier,
+    run_lender_exception_dossier,
+)
+from rgw.fusion.macro_issuers import recipe_macro_issuers
 from rgw.recipes.workflows import (
     recipe_academic_scan,
     recipe_company_dossier,
@@ -960,6 +965,9 @@ RECIPE_HANDLERS: dict[str, Callable[..., Envelope]] = {
     "read_urls": recipe_read_urls,
     "academic_scan": recipe_academic_scan,
     "expert_scan": recipe_expert_scan,
+    "macro_issuers": recipe_macro_issuers,
+    "lender_exception_queue": run_lender_exception_dossier,
+    "grant_exception_queue": run_grant_exception_dossier,
 }
 
 RECIPES: dict[str, dict[str, Any]] = {
@@ -991,6 +999,18 @@ RECIPES: dict[str, dict[str, Any]] = {
             "include_channels": "bool=False",
             "serper_fallback": "bool=False",
         },
+    },
+    "macro_issuers": {
+        "summary": "$0 direct central-bank (FEDS/IFDP/regional Fed), BIS RDF, and World Bank OKR working papers with separated paper/appendix/workbook roles & xlsx sheet names",
+        "params_schema": {"issuers": "str='feds,ifdp,bis,worldbank_okr'", "query": "str='inflation'", "limit": "int=5", "inspect_workbooks": "bool=True"},
+    },
+    "lender_exception_queue": {
+        "summary": "Two-wave $0 HMDA/FDIC/GLEIF lender exemption coverage queue (dated Reg C threshold, Mini NAS screen, shifted-CERT control, live GLEIF verification, DuckDB cards)",
+        "params_schema": {"report_year": "int=2024", "db_path": "str|None"},
+    },
+    "grant_exception_queue": {
+        "summary": "Two-wave $0 Grant funding-family exception queue (USAspending without UEI inference + adjacent-year NIH RePORTER + PubMed/PMC XML spans, DuckDB cards)",
+        "params_schema": {"org_name": "str='BROAD INSTITUTE, INC.'", "query": "str='Broad Institute'", "ein": "str='263428781'", "extra_cores": "str='U24HG006834'", "limit": "int=10", "resolve_pubmed": "bool=True", "db_path": "str|None"},
     },
 }
 

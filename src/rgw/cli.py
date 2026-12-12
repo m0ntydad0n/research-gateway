@@ -17,6 +17,8 @@ from rgw.core.router import DEFAULT_COMPACT_MAX_CHARS, Gateway
 app = typer.Typer(name="rgw", help="Personal Deep-Research Data Gateway (read-only, SSRF-hardened)", add_completion=False)
 cache_app = typer.Typer(help="Inspect or manage local SQLite cache")
 app.add_typer(cache_app, name="cache")
+fusion_app = typer.Typer(help="Local DuckDB receipt/claim/diff store, join controls, and exception queues ($0)")
+app.add_typer(fusion_app, name="fusion")
 
 
 def _parse_params(param_list: Optional[List[str]], json_params: Optional[str]) -> dict:
@@ -350,6 +352,79 @@ def cache_purge() -> None:
     gw = Gateway()
     removed = gw.cache.purge_expired()
     typer.echo(json.dumps({"purged_expired": removed}))
+
+
+@fusion_app.command("controls")
+def fusion_controls(
+    db: Optional[pathlib.Path] = typer.Option(None, "--db", help="DuckDB file path (default: in-memory)"),
+    no_mini: bool = typer.Option(False, "--no-mini", help="Skip live read-only Mini NAS Parquet inflation checks"),
+) -> None:
+    """Run Day 4 join-inflation, revision-first clock, replay-idempotency, and four-control checks ($0)."""
+    from rgw.fusion.dossiers import run_day4_controls
+    res = run_day4_controls(db_path=db if db is not None else ":memory:", include_mini=not no_mini)
+    typer.echo(json.dumps(res, ensure_ascii=False, indent=2, default=str))
+
+
+@fusion_app.command("lenders")
+def fusion_lenders(
+    year: int = typer.Option(2024, "--year", help="HMDA report year (dated Reg C threshold applied)"),
+    db: Optional[pathlib.Path] = typer.Option(None, "--db", help="DuckDB fusion store path"),
+    fmt: str = typer.Option("md", "--format", "-f", help="md | compact | json"),
+    out: Optional[pathlib.Path] = typer.Option(None, "--out", "-o", help="Write output to file"),
+    no_cache: bool = typer.Option(False, "--no-cache"),
+) -> None:
+    """Run Wave 1 + Wave 2 HMDA/FDIC/GLEIF lender exemption coverage queue ($0)."""
+    gw = Gateway()
+    params: dict = {"report_year": year}
+    if db is not None:
+        params["db_path"] = str(db)
+    env = gw.recipe("lender_exception_queue", params, no_cache=no_cache)
+    _emit(env, fmt, out)
+
+
+@fusion_app.command("grants")
+def fusion_grants(
+    org_name: str = typer.Option("BROAD INSTITUTE, INC.", "--org", help="NIH RePORTER ORG_NAME"),
+    query: str = typer.Option("Broad Institute", "--query", help="USAspending recipient query"),
+    ein: str = typer.Option("263428781", "--ein", help="Nonprofit EIN anchor (never inferred as UEI)"),
+    extra_cores: str = typer.Option("U24HG006834", "--extra-cores", help="Comma-separated extra NIH core IDs"),
+    limit: int = typer.Option(10, "--limit", "-n"),
+    no_pubmed: bool = typer.Option(False, "--no-pubmed", help="Skip Wave 2 PubMed/PMC XML checks"),
+    db: Optional[pathlib.Path] = typer.Option(None, "--db", help="DuckDB fusion store path"),
+    fmt: str = typer.Option("md", "--format", "-f", help="md | compact | json"),
+    out: Optional[pathlib.Path] = typer.Option(None, "--out", "-o", help="Write output to file"),
+    no_cache: bool = typer.Option(False, "--no-cache"),
+) -> None:
+    """Run Wave 1 + Wave 2 Grant funding-family exception queue ($0)."""
+    gw = Gateway()
+    params: dict = {
+        "org_name": org_name,
+        "query": query,
+        "ein": ein,
+        "extra_cores": extra_cores,
+        "limit": limit,
+        "resolve_pubmed": not no_pubmed,
+    }
+    if db is not None:
+        params["db_path"] = str(db)
+    env = gw.recipe("grant_exception_queue", params, no_cache=no_cache)
+    _emit(env, fmt, out)
+
+
+@fusion_app.command("queue")
+def fusion_queue(
+    db: Optional[pathlib.Path] = typer.Option(None, "--db", help="DuckDB fusion store path (default: RGW state dir)"),
+    kind: Optional[str] = typer.Option(None, "--kind", help="Filter by queue_kind"),
+    limit: int = typer.Option(25, "--limit", "-n"),
+) -> None:
+    """List ranked discrepancy review cards with receipt and span references from the local DuckDB store."""
+    from rgw.fusion.store import FusionStore
+    gw = Gateway()
+    target = db if db is not None else (gw.cache.state_dir / "fusion.duckdb")
+    with FusionStore(target) as store:
+        cards = store.list_review_queue(queue_kind=kind, limit=limit)
+        counts = store.summary_counts()
+    typer.echo(json.dumps({"store_path": str(target), "counts": counts, "cards": cards}, ensure_ascii=False, indent=2))
 
 
 @app.command()

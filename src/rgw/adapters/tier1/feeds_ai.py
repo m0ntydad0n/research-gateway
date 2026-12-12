@@ -86,20 +86,27 @@ def _parse_feed_xml(xml_bytes: bytes, feed_url: str, limit: int) -> tuple[str, s
                 break
         return feed_type, feed_title, items
 
-    # RSS 2.0 / Podcast XML / RDF
-    feed_type = "rss"
+    # RSS 2.0 / Podcast XML / RDF 1.0 (RSS 1.0 puts <channel> and <item> as siblings under <rdf:RDF>)
+    feed_type = "rdf" if root_tag == "rdf" else "rss"
     channel = None
     for child in root:
         if _local_tag(child.tag) == "channel":
             channel = child
             break
-    container = channel if channel is not None else root
-    feed_title = sanitize_text(_child_text(container, "title") or feed_url)[0]
-    for item in container:
-        if _local_tag(item.tag) != "item":
-            continue
+    header_elem = channel if channel is not None else root
+    feed_title = sanitize_text(_child_text(header_elem, "title") or feed_url)[0]
+    item_elems = [c for c in (channel if channel is not None else root) if _local_tag(c.tag) == "item"]
+    if not item_elems and root is not channel:
+        item_elems = [c for c in root if _local_tag(c.tag) == "item"]
+    for item in item_elems:
         title = sanitize_text(" ".join(_child_text(item, "title").split()))[0]
-        link = urllib.parse.urljoin(feed_url, _child_text(item, "link", "guid")) if _child_text(item, "link", "guid") else ""
+        raw_link = _child_text(item, "link", "guid")
+        if not raw_link:
+            for attr_k, attr_v in item.attrib.items():
+                if _local_tag(attr_k) == "about" and attr_v:
+                    raw_link = attr_v.strip()
+                    break
+        link = urllib.parse.urljoin(feed_url, raw_link) if raw_link else ""
         pub = _child_text(item, "pubdate", "date")[:25]
         desc_raw = _child_text(item, "description", "summary", "encoded")
         if "<" in desc_raw and ">" in desc_raw:
