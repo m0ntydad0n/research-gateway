@@ -495,9 +495,11 @@ def resolve_free_academic_work(
         "relations": cr_work.get("relations") if isinstance(cr_work, dict) else {},
     }
 
+    arxiv_ver_m = re.search(r"(v\d+)$", arxiv_norm or "", re.I)
     version_record = {
         "version": version_label,
         "pmc_version": file_record.get("pmc_version"),
+        "arxiv_version_pinned": arxiv_ver_m.group(1).lower() if arxiv_ver_m else None,
         "ambiguous": version_label == "unknown" and file_record["retrieved"],
         "quarantined": bool(quarantine),
     }

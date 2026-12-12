@@ -427,6 +427,107 @@ def fusion_queue(
     typer.echo(json.dumps({"store_path": str(target), "counts": counts, "cards": cards}, ensure_ascii=False, indent=2))
 
 
+@fusion_app.command("prototypes")
+def fusion_prototypes(
+    datacite_doi: str = typer.Option("10.5061/dryad.hx3ffbgjj", "--datacite-doi", help="DataCite DOI to probe"),
+    osti_id: str = typer.Option("3630799", "--osti-id", help="DOE OSTI record ID"),
+    ntrs_query: str = typer.Option("solar", "--ntrs-query", help="NASA NTRS search query"),
+    hf_repo: str = typer.Option("rajpurkar/squad", "--hf-repo", help="Hugging Face dataset/model repo ID"),
+    hf_rev: str = typer.Option("7b6d24c440a36b6815f21b70d25016731768db1f", "--hf-rev", help="Pinned HF git SHA"),
+    nsf_award: str = typer.Option("2611922", "--nsf-award", help="NSF award ID to verify against USAspending"),
+    osf_provider: str = typer.Option("socarxiv", "--osf-provider", help="OSF preprint provider"),
+    hal_query: str = typer.Option("photovoltaic", "--hal-query", help="HAL search query"),
+) -> None:
+    """Run Day 6 $0 prototypes (DataCite, OSTI/NTRS, OSF/HAL, revision-pinned HF card, NSF<->USAspending)."""
+    from rgw.fusion.prototypes import (
+        fetch_datacite_doi,
+        fetch_hal_works,
+        fetch_hf_revision_card,
+        fetch_ntrs_records,
+        fetch_osf_preprints,
+        fetch_osti_records,
+        verify_nsf_usaspending_award,
+    )
+    res = {
+        "datacite": fetch_datacite_doi(datacite_doi),
+        "osti": fetch_osti_records(osti_id=osti_id),
+        "ntrs": fetch_ntrs_records(query=ntrs_query, page_size=2),
+        "osf": fetch_osf_preprints(provider=osf_provider, limit=1),
+        "hal": fetch_hal_works(query=hal_query, rows=2),
+        "hf_card": fetch_hf_revision_card(hf_repo, kind="datasets", revision=hf_rev or None),
+        "nsf_usaspending": verify_nsf_usaspending_award(nsf_award),
+    }
+    typer.echo(json.dumps(res, ensure_ascii=False, indent=2, default=str))
+
+
+@fusion_app.command("name-blocks")
+def fusion_name_blocks() -> None:
+    """Benchmark baseline vs alternate Form 5500 <-> IRS EO BMF blocking keys on Mini NAS ($0, read-only)."""
+    from rgw.fusion.prototypes import benchmark_alternate_name_blocks
+    res = benchmark_alternate_name_blocks()
+    typer.echo(json.dumps(res, ensure_ascii=False, indent=2, default=str))
+
+
+@fusion_app.command("benchmark")
+def fusion_benchmark(
+    out_dir: Optional[pathlib.Path] = typer.Option(None, "--out-dir", help="Directory for immutable receipt + manifest.json"),
+    no_issuers: bool = typer.Option(False, "--no-issuers", help="Skip separate issuer/Day-6 panel"),
+    with_mini: bool = typer.Option(False, "--with-mini", help="Also run live Mini NAS inflation checks"),
+) -> None:
+    """Run Day 7 $0 decision benchmark (fresh balanced DOIs + issuer panel + release gates + manifest pointer)."""
+    from rgw.fusion.benchmark import run_day7_benchmark
+    gw = Gateway()
+    res = run_day7_benchmark(
+        gw,
+        out_dir=out_dir,
+        include_issuer_panel=not no_issuers,
+        include_mini_controls=with_mini,
+    )
+    typer.echo(json.dumps(res, ensure_ascii=False, indent=2, default=str))
+    if not res.get("all_gates_passed"):
+        raise typer.Exit(code=1)
+
+
+@fusion_app.command("rollback")
+def fusion_rollback(
+    manifest: pathlib.Path = typer.Argument(..., help="Path to manifest.json to roll back"),
+) -> None:
+    """Roll back a Day 7 manifest pointer to previous_run_id."""
+    from rgw.fusion.benchmark import rollback_manifest
+    res = rollback_manifest(manifest)
+    typer.echo(json.dumps(res, ensure_ascii=False, indent=2))
+
+
+@fusion_app.command("study-freeze")
+def fusion_study_freeze(
+    study_id: str = typer.Option("hmda_fema_2024_pilot", "--study-id"),
+    out: Optional[pathlib.Path] = typer.Option(None, "--out", "-o", help="Write sealed study freeze JSON"),
+    family_size: int = typer.Option(12586, "--family-size", help="Preregistered test family size m for BY threshold"),
+) -> None:
+    """Freeze a SHA-256-sealed study protocol (clocks, controls, BY family, holdouts) before any statistical run."""
+    from rgw.fusion.benchmark import freeze_study_protocol
+    res = freeze_study_protocol(
+        study_id=study_id,
+        question="Do post-freeze 2024 FEMA DR declarations improve county mortgage volume forecasts beyond prior lender mix and region?",
+        exposure_path="prior_year_hmda_lender_county_shares -> post_freeze_fema_dr_counts",
+        outcome_grain="lender_county_year (grain-conserved, collapsed FEMA declarations)",
+        admissible_clock="revision_first_bitemporal (GREATEST(published_at, seen_at, ready_at) <= as_of)",
+        controls=["prior_year_lender_mix", "census_region", "cdc_svi_county_vintage_frozen"],
+        horizons=["annual_2024", "annual_2025_holdout"],
+        exclusions=["unmatched_gleif_entities", "unverified_authority_certs", "contemporaneous_post_treatment_shares"],
+        effect_floor="material_out_of_sample_r2_lift_over_prior_mix_after_execution_delay",
+        dependence_unit="state_quarter_cluster",
+        null_simulation="time_block_shift_and_unaffected_county_placebos",
+        test_family_size=family_size,
+        stopping_rule="single_confirmatory_evaluation_after_holdout_unseal_or_ebh_if_sequential",
+        holdout_period="2025-01-01..2025-12-31",
+        unseen_entity_families=["20pct_hash_heldout_lender_parent_families"],
+        out_path=out,
+        repo_dir=pathlib.Path.cwd(),
+    )
+    typer.echo(json.dumps(res, ensure_ascii=False, indent=2))
+
+
 @app.command()
 def quickstart(
     example: bool = typer.Option(False, "--example", help="Run the bundled synthetic, offline example"),
