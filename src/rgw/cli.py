@@ -53,6 +53,7 @@ def _emit(env: Envelope, fmt: str, out_path: Optional[pathlib.Path]) -> None:
                 "stage": env.stage,
                 "content_trust": env.content_trust,
                 "raw_artifact_path": env.raw_artifact_path,
+                "coverage": env.coverage,
                 "data": env.data,
                 "error": env.error,
             },
@@ -216,12 +217,54 @@ def recall_index(
 
 
 @app.command()
+def resolve(
+    doi: Optional[str] = typer.Option(None, "--doi", help="Exact DOI to resolve ($0 waterfall)"),
+    pmid: Optional[str] = typer.Option(None, "--pmid", help="Exact PubMed PMID"),
+    pmcid: Optional[str] = typer.Option(None, "--pmcid", help="Exact PMC ID (e.g. PMC1817752)"),
+    arxiv_id: Optional[str] = typer.Option(None, "--arxiv", help="Exact arXiv ID (e.g. 1706.03762)"),
+    url: Optional[str] = typer.Option(None, "--url", help="Direct $0 issuer URL"),
+    no_full_text: bool = typer.Option(False, "--no-full-text", help="Metadata & rights only; skip full-text fetch"),
+    max_chars: int = typer.Option(24000, "--max-chars", help="Max inline characters for web-extracted files"),
+    fmt: str = typer.Option("json", "--format", "-f", help="md | compact | json"),
+    out: Optional[pathlib.Path] = typer.Option(None, "--out", "-o", help="Write output to file"),
+    ledger: Optional[pathlib.Path] = typer.Option(None, "--ledger", "-L", help="Auto-register citations into grounded-citations ledger.json"),
+) -> None:
+    """Resolve a scholarly work through the $0 free-academia waterfall (separate work, version, file & rights)."""
+    gw = Gateway()
+    env = gw.resolve_work(
+        doi=doi,
+        pmid=pmid,
+        pmcid=pmcid,
+        arxiv_id=arxiv_id,
+        url=url,
+        fetch_full_text=not no_full_text,
+        max_chars=max_chars,
+        ledger_path=ledger,
+    )
+    _emit(env, fmt, out)
+
+
+@app.command()
 def discover(
     query: str = typer.Option("", "--query", "-q", help="Keyword filter"),
     pack: str = typer.Option("", "--pack", "-p", help="Pack filter: web|company|tech|academic|news|gov|x|paid_fallback"),
+    dispositions: bool = typer.Option(False, "--dispositions", help="Include explicit route dispositions (eligible/missing_key/paid_disabled/blocked)"),
+    allow_paid: bool = typer.Option(False, "--allow-paid", help="Evaluate dispositions with paid sources enabled"),
 ) -> None:
     """Search registered data sources by keyword or pack."""
     gw = Gateway()
+    if dispositions:
+        disp_map = {row["id"]: row for row in gw.route_dispositions(allow_paid=allow_paid)}
+        out_rows = []
+        for s in gw.discover(query=query, pack=pack):
+            d = s.model_dump()
+            row = disp_map.get(s.id, {})
+            d["disposition"] = row.get("disposition")
+            d["disposition_reason"] = row.get("reason")
+            d["optional_key_present"] = row.get("optional_key_present")
+            out_rows.append(d)
+        typer.echo(json.dumps(out_rows, indent=2))
+        return
     typer.echo(json.dumps([s.model_dump() for s in gw.discover(query=query, pack=pack)], indent=2))
 
 

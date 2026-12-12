@@ -7,7 +7,7 @@ import math
 import os
 import pathlib
 import uuid
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 import httpx
 
@@ -101,6 +101,8 @@ from rgw.adapters.tier2.twitterapi_io import (
     x_user_info,
 )
 from rgw.core.cache import CacheStore, make_cache_key
+from rgw.core.coverage import annotate_envelope_coverage, compute_route_dispositions
+from rgw.core.doc_resolver import resolve_free_academic_work
 from rgw.core.ledger import BudgetExceededError, ProviderCircuitOpenError, SpendLedger
 from rgw.core.ledger_bridge import register_envelope_to_ledger, resolve_rgw_ledger_path
 from rgw.core.models import Envelope, Quote, SourceSpec, estimate_tokens
@@ -270,10 +272,10 @@ SOURCES: dict[str, SourceSpec] = {
         pack="company",
         tier="tier1_free",
         provider="sec_edgar",
-        summary="SEC EDGAR EFTS full-text search across all filings ($0)",
+        summary="SEC EDGAR EFTS full-text search across all filings with optional full submission span check ($0)",
         estimated_cost_usd=0.0,
         default_ttl_s=1800,
-        params_schema={"query": "str", "forms": "str|None", "limit": "int=10"},
+        params_schema={"query": "str", "forms": "str|None", "limit": "int=10", "fetch_full_text": "bool=False", "max_fetch": "int=3"},
     ),
     "kyb.gleif_lei": SourceSpec(
         id="kyb.gleif_lei",
@@ -467,10 +469,10 @@ SOURCES: dict[str, SourceSpec] = {
         pack="academic",
         tier="tier1_free",
         provider="openalex",
-        summary="OpenAlex scholarly works or authors + citation counts ($0; optional OPENALEX_API_KEY)",
+        summary="OpenAlex exact DOI or search for works/authors with OA locations, grants & retractions ($0; optional OPENALEX_API_KEY)",
         estimated_cost_usd=0.0,
         default_ttl_s=86400,
-        params_schema={"query": "str", "limit": "int=8", "entity": "works|authors"},
+        params_schema={"query": "str=''", "doi": "str|None", "limit": "int=8", "entity": "works|authors"},
     ),
     "research.arxiv": SourceSpec(
         id="research.arxiv",
@@ -487,20 +489,20 @@ SOURCES: dict[str, SourceSpec] = {
         pack="academic",
         tier="tier1_free",
         provider="pubmed",
-        summary="NCBI PubMed search & exact PMID/PMCID article retrieval with PMC JATS full text & license evidence ($0)",
+        summary="NCBI PubMed search & exact PMID/PMCID retrieval with PMC Cloud S3 / Europe PMC full text, grants & structural license ($0)",
         estimated_cost_usd=0.0,
         default_ttl_s=86400,
-        params_schema={"query": "str=''", "pmid": "str|None", "pmcid": "str|None", "limit": "int=8"},
+        params_schema={"query": "str=''", "pmid": "str|None", "pmcid": "str|None", "limit": "int=8", "full_body": "bool=False", "xml_fallback": "bool=False"},
     ),
     "research.crossref": SourceSpec(
         id="research.crossref",
         pack="academic",
         tier="tier1_free",
         provider="crossref",
-        summary="Crossref DOI metadata, work types, license/content links & citation counts ($0)",
+        summary="Crossref exact DOI lookup or search with work types, relations, funders, retractions & license/content links ($0)",
         estimated_cost_usd=0.0,
         default_ttl_s=86400,
-        params_schema={"query": "str", "limit": "int=8"},
+        params_schema={"query": "str=''", "doi": "str|None", "limit": "int=8"},
     ),
     "research.wikipedia": SourceSpec(
         id="research.wikipedia",
@@ -974,8 +976,8 @@ RECIPES: dict[str, dict[str, Any]] = {
         "params_schema": {"urls": "list[str]", "max_chars": "int=8000"},
     },
     "academic_scan": {
-        "summary": "Parallel literature scan across OpenAlex, arXiv, PubMed, and Crossref ($0)",
-        "params_schema": {"query": "str", "limit": "int=5"},
+        "summary": "Parallel literature scan across OpenAlex, arXiv, PubMed, and Crossref, or exact $0 work/rights resolution by doi/pmid/pmcid/arxiv_id ($0)",
+        "params_schema": {"query": "str=''", "limit": "int=5", "doi": "str|None", "pmid": "str|None", "pmcid": "str|None", "arxiv_id": "str|None"},
     },
     "expert_scan": {
         "summary": "Human-expert & practitioner inspiration scan: personal sites, certified partner/teardown domain packs, Discourse forums, podcasts, YouTube channels, $0 deep reads & visual_handoff",
@@ -1002,8 +1004,9 @@ _INTERNAL_PARAMS = {"gw", "allow_paid", "no_cache", "run_id", "api_key", "client
 _TRUE, _FALSE = {"true", "1", "yes", "on"}, {"false", "0", "no", "off"}
 
 
-def _param_error(source: str, exc: Exception, tier: str = "tier1_free") -> Envelope:
-    return Envelope(ok=False, source=source, tier=tier, stage="param_error", error=str(exc)).finalize()
+def _param_error(source: str, exc: Exception, tier: Literal["tier1_free", "tier2_paid"] = "tier1_free") -> Envelope:
+    env = Envelope(ok=False, source=source, tier=tier, stage="param_error", error=str(exc)).finalize()
+    return annotate_envelope_coverage(env, spec=SOURCES.get(source))
 
 
 def _int_param(params: dict[str, Any], key: str, default: int) -> int:
@@ -1090,6 +1093,37 @@ class Gateway:
     def list_recipes(self) -> dict[str, dict[str, Any]]:
         return dict(RECIPES)
 
+    def route_dispositions(self, *, allow_paid: bool = False) -> list[dict[str, Any]]:
+        """Return explicit pre-execution dispositions for all registered adapters ($0 fail-closed)."""
+        return compute_route_dispositions(SOURCES, ledger=self.ledger, allow_paid=allow_paid)
+
+    def resolve_work(
+        self,
+        *,
+        doi: str | None = None,
+        pmid: str | int | None = None,
+        pmcid: str | None = None,
+        arxiv_id: str | None = None,
+        url: str | None = None,
+        fetch_full_text: bool = True,
+        max_chars: int = 24_000,
+        timeout: float = 15.0,
+        ledger_path: pathlib.Path | str | None = None,
+    ) -> Envelope:
+        """Resolve a scholarly work through the $0 free-academia waterfall with separated work/version/file/rights."""
+        env = resolve_free_academic_work(
+            doi=doi,
+            pmid=pmid,
+            pmcid=pmcid,
+            arxiv_id=arxiv_id,
+            url=url,
+            fetch_full_text=fetch_full_text,
+            max_chars=max_chars,
+            timeout=timeout,
+            cache=self.cache,
+        )
+        return self._finalize_envelope(env, ledger_path=ledger_path)
+
     def discover(self, query: str = "", pack: str = "") -> list[SourceSpec]:
         q = query.strip().lower()
         p = pack.strip().lower()
@@ -1151,6 +1185,7 @@ class Gateway:
 
     def _finalize_envelope(self, env: Envelope, *, ledger_path: pathlib.Path | str | None = None) -> Envelope:
         env = annotate_envelope_tiers(env)
+        env = annotate_envelope_coverage(env, spec=SOURCES.get(env.source))
         lpath = resolve_rgw_ledger_path(ledger_path)
         if lpath is not None and env.ok:
             assigned = register_envelope_to_ledger(env, lpath)
@@ -1168,7 +1203,7 @@ class Gateway:
         *,
         source: str,
         provider: str,
-        tier: str,
+        tier: Literal["tier1_free", "tier2_paid"],
         estimate: float,
         allow_paid: bool,
         rid: str,
@@ -1188,14 +1223,20 @@ class Gateway:
                 res_id = self.ledger.reserve(run_id=rid, source=source, provider=provider, tier=tier,
                                              estimated_usd=estimate, allow_paid=allow_paid)
             except (BudgetExceededError, ProviderCircuitOpenError) as exc:
-                return Envelope(ok=False, source=source, tier=tier, stage="budget_guard", error=str(exc)).finalize()
+                return annotate_envelope_coverage(
+                    Envelope(ok=False, source=source, tier=tier, stage="budget_guard", error=str(exc)).finalize(),
+                    spec=SOURCES.get(source),
+                )
         try:
             env = invoke()
         except PaymentRequiredError as exc:
             self.ledger.trip_circuit(provider, str(exc))
             if res_id is not None:
                 self.ledger.settle(res_id, actual_usd=0.0, http_status=402, release=True)
-            return Envelope(ok=False, source=source, tier=tier, stage="circuit_tripped_402", error=str(exc)).finalize()
+            return annotate_envelope_coverage(
+                Envelope(ok=False, source=source, tier=tier, stage="circuit_tripped_402", error=str(exc)).finalize(),
+                spec=SOURCES.get(source),
+            )
         if res_id is not None:
             if env.ok:
                 paid = env.cost_usd > 0
@@ -1300,11 +1341,13 @@ class Gateway:
                     self.cache.set(key, source_id, env.model_dump(), ttl_s=ttl, content_hash=env.content_hash)
                 return self._finalize_envelope(env, ledger_path=ledger_path)
 
-            last_error_env = env
+            last_error_env = annotate_envelope_coverage(env, spec=spec)
             if not is_auto:
-                return env
+                return last_error_env
 
-        return last_error_env or Envelope(ok=False, source="search.auto", error="No search provider succeeded").finalize()
+        return last_error_env or annotate_envelope_coverage(
+            Envelope(ok=False, source="search.auto", error="No search provider succeeded").finalize()
+        )
 
     def read(
         self,
@@ -1401,7 +1444,9 @@ class Gateway:
     ) -> Envelope:
         spec = SOURCES.get(source_id)
         if not spec:
-            return Envelope(ok=False, source=source_id, error=f"Unknown source: {source_id!r}").finalize()
+            return annotate_envelope_coverage(
+                Envelope(ok=False, source=source_id, stage="not_found", error=f"Unknown source: {source_id!r}").finalize()
+            )
 
         p = dict(params or {})
         try:

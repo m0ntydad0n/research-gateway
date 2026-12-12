@@ -507,7 +507,7 @@ def gov_usaspending(
         lim = max(1, min(limit, 50))
         payload = {
             "filters": filters,
-            "fields": ["Award ID", "Recipient Name", "Start Date", "End Date", amount_field, "Awarding Agency", "Description", "generated_internal_id"],
+            "fields": ["Award ID", "Recipient Name", "Recipient UEI", "Start Date", "End Date", amount_field, "Awarding Agency", "Description", "generated_internal_id"],
             "limit": lim,
             "page": 1,
             "sort": amount_field,
@@ -530,10 +530,15 @@ def gov_usaspending(
             desc = sanitize_text(str(row.get("Description") or ""))[0][:240]
             amt = row.get(amount_field)
             gen_id = str(row.get("generated_internal_id") or "")
+            uei_raw = str(row.get("Recipient UEI") or "").strip()
+            uei = sanitize_text(uei_raw)[0] or None
             url = f"https://www.usaspending.gov/award/{urllib.parse.quote(gen_id, safe='')}" if gen_id else "https://www.usaspending.gov/search"
             item = {
                 "award_id": award_id,
+                "generated_internal_id": gen_id or None,
                 "recipient": recip,
+                "recipient_uei": uei,
+                "recipient_uei_unavailable_reason": None if uei else "not_present_in_award_row",
                 "awarding_agency": awarding,
                 "amount": amt,
                 "start_date": row.get("Start Date"),

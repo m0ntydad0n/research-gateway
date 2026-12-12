@@ -114,7 +114,7 @@ def recipe_company_dossier(
     step_meta = {}
     for name, _ in tasks:
         e = res[name]
-        step_meta[name] = {"ok": e.ok, "ms": e.latency_ms, "cached": e.cached, "cost_usd": e.cost_usd, "error": e.error}
+        step_meta[name] = {"ok": e.ok, "ms": e.latency_ms, "cached": e.cached, "cost_usd": e.cost_usd, "coverage": e.coverage, "error": e.error}
         sections += _section(name, e)
     return _recipe_envelope("recipe.company_dossier", "recipe_parallel", sections, list(res.values()), t0,
                             {"company": company, "identity_join_verified": False, "steps": step_meta})
@@ -173,7 +173,7 @@ def recipe_topic_sweep(
         {
             "topic": topic,
             "urls_read": urls_to_read,
-            "steps": {k: {"ok": v.ok, "ms": v.latency_ms, "cost_usd": v.cost_usd, "error": v.error} for k, v in {**res, **read_envs}.items()},
+            "steps": {k: {"ok": v.ok, "ms": v.latency_ms, "cost_usd": v.cost_usd, "coverage": v.coverage, "error": v.error} for k, v in {**res, **read_envs}.items()},
         },
     )
 
@@ -194,7 +194,7 @@ def recipe_read_urls(
     step_meta = []
     for i, u in enumerate(urls, 1):
         e = res[f"url_{i}"]
-        step_meta.append({"url": u, "ok": e.ok, "stage": e.stage, "ms": e.latency_ms, "tokens": e.tokens_est, "error": e.error})
+        step_meta.append({"url": u, "ok": e.ok, "stage": e.stage, "ms": e.latency_ms, "tokens": e.tokens_est, "coverage": e.coverage, "error": e.error})
         if e.ok and e.markdown:
             sections.append(e.markdown)
             sections.append("\n---\n")
@@ -207,12 +207,26 @@ def recipe_read_urls(
 def recipe_academic_scan(
     gw: "Gateway",
     *,
-    query: str,
+    query: str = "",
     limit: int = 5,
+    doi: str | None = None,
+    pmid: str | None = None,
+    pmcid: str | None = None,
+    arxiv_id: str | None = None,
     no_cache: bool = False,
     run_id: str | None = None,
 ) -> Envelope:
     t0 = time.monotonic()
+    if any([doi, pmid, pmcid, arxiv_id]):
+        env = gw.resolve_work(doi=doi, pmid=pmid, pmcid=pmcid, arxiv_id=arxiv_id)
+        return env.model_copy(update={"source": "recipe.academic_scan"})
+    if not isinstance(query, str) or not query.strip():
+        return Envelope(
+            ok=False,
+            source="recipe.academic_scan",
+            stage="param_error",
+            error="Provide query for academic scan, or exact doi/pmid/pmcid/arxiv_id for $0 full-text resolution",
+        ).finalize()
     tasks = [
         ("openalex", lambda: gw.call("research.openalex", {"query": query, "limit": limit}, no_cache=no_cache, run_id=run_id)),
         ("arxiv", lambda: gw.call("research.arxiv", {"query": query, "limit": limit}, no_cache=no_cache, run_id=run_id)),
@@ -223,7 +237,10 @@ def recipe_academic_scan(
     sections = [f"# Academic Scan: {query}", ""]
     for name in ("openalex", "arxiv", "pubmed", "crossref"):
         sections += _section(name, res[name])
-    steps = {k: {"ok": v.ok, "ms": v.latency_ms, "count": (v.data or {}).get("count", 0), "error": v.error} for k, v in res.items()}
+    steps = {
+        k: {"ok": v.ok, "ms": v.latency_ms, "count": (v.data or {}).get("count", 0), "coverage": v.coverage, "error": v.error}
+        for k, v in res.items()
+    }
     return _recipe_envelope("recipe.academic_scan", "recipe_academic", sections, list(res.values()), t0, {"query": query, "steps": steps})
 
 

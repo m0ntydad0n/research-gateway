@@ -8,6 +8,7 @@ Stages:
 """
 from __future__ import annotations
 
+import hashlib
 import pathlib
 import tempfile
 import time
@@ -43,6 +44,20 @@ WAF_MARKERS = (
     "attention required! | cloudflare",
     "access denied",
     "cf-browser-verification",
+    "verify you are human",
+    "please turn javascript on and reload",
+    "are you a robot",
+    "bot protection",
+    "ddos-guard",
+)
+
+JS_SHELL_MARKERS = (
+    "enable javascript to run this app",
+    "javascript is disabled in this browser",
+    "you need to enable javascript",
+    "before you continue to youtube",
+    "sign in to confirm you’re not a bot",
+    "sign in to confirm you're not a bot",
 )
 
 
@@ -61,6 +76,50 @@ def _looks_like_waf_or_empty(text: str, status_code: int) -> bool:
     if len(low.strip()) < 120 and any(m in low for m in WAF_MARKERS):
         return True
     return False
+
+
+def _assess_readability(title: str, markdown: str, *, is_document: bool = False) -> dict[str, object]:
+    """Separate extraction success from readability/shell quarantine (flags 200 challenge/title shells)."""
+    body = (markdown or "").strip()
+    low = body.lower()
+    title_low = (title or "").strip().lower()
+    if len(body) < 2500 and any(m in low for m in WAF_MARKERS):
+        return {
+            "readability_status": "challenge_shell",
+            "challenge_detected": True,
+            "quarantined": True,
+            "quarantine_reason": "http_200_waf_or_bot_challenge_shell",
+        }
+    if len(body) < 1500 and any(m in low for m in JS_SHELL_MARKERS):
+        return {
+            "readability_status": "challenge_shell",
+            "challenge_detected": True,
+            "quarantined": True,
+            "quarantine_reason": "http_200_js_or_consent_shell",
+        }
+    if not is_document and title_low and len(body) < 300:
+        body_norm = " ".join(low.split())
+        title_norm = " ".join(title_low.split())
+        if not body_norm or body_norm == title_norm or (title_norm in body_norm and len(body_norm) - len(title_norm) < 40):
+            return {
+                "readability_status": "title_only_shell",
+                "challenge_detected": False,
+                "quarantined": True,
+                "quarantine_reason": "http_200_title_only_shell",
+            }
+    if len(body) < 200:
+        return {
+            "readability_status": "thin_shell",
+            "challenge_detected": False,
+            "quarantined": False,
+            "quarantine_reason": "thin_body_under_200_chars",
+        }
+    return {
+        "readability_status": "binary_document" if is_document else "readable",
+        "challenge_detected": False,
+        "quarantined": False,
+        "quarantine_reason": None,
+    }
 
 
 def _extract_document_markdown(content: bytes, url: str, content_type: str) -> tuple[str, str]:
@@ -227,6 +286,9 @@ def extract_url(
     tier = "tier1_free"
     cost_usd = 0.0
     extra_meta: dict[str, str] = {}
+    raw_sha256: str | None = None
+    raw_bytes_len: int | None = None
+    is_doc_extracted = False
 
     try:
         resp = None
@@ -249,22 +311,32 @@ def extract_url(
 
         if resp is not None and resp.status_code == 200 and _is_document(final_url, ct):
             stage = "http_markitdown"
+            is_doc_extracted = True
+            raw_sha256 = hashlib.sha256(resp.content).hexdigest()
+            raw_bytes_len = len(resp.content)
             title, raw_md = _extract_document_markdown(resp.content, final_url, ct)
             markdown, inv = sanitize_text(raw_md)
             sanitizer_stats = {"invisible_chars_removed": inv}
         elif resp is not None and resp.status_code == 200 and _is_native_markdown(ct, resp.text) and not _looks_like_waf_or_empty(resp.text, resp.status_code):
             stage = "http_native_markdown"
+            raw_sha256 = hashlib.sha256(resp.content).hexdigest()
+            raw_bytes_len = len(resp.content)
             title, markdown, sanitizer_stats = _extract_native_markdown(resp.text, final_url)
         elif resp is not None and resp.status_code == 200 and not _looks_like_waf_or_empty(resp.text, resp.status_code):
             stage = "http_trafilatura"
+            raw_sha256 = hashlib.sha256(resp.content).hexdigest()
+            raw_bytes_len = len(resp.content)
             title, markdown, sanitizer_stats = _extract_html_markdown(resp.text, final_url)
         else:
             # Escalate to Stage 2: Chrome TLS impersonation (handles 403/429/WAF AND Stage 1 SSL/TLS quirks)
             stage = "curl_cffi_chrome"
             final_url, st2, hdrs2, body2 = _curl_cffi_safe_fetch(url, timeout=timeout)
             ct2 = hdrs2.get("content-type", "")
+            raw_sha256 = hashlib.sha256(body2).hexdigest()
+            raw_bytes_len = len(body2)
             if st2 == 200 and _is_document(final_url, ct2):
                 stage = "curl_cffi_markitdown"
+                is_doc_extracted = True
                 title, raw_md = _extract_document_markdown(body2, final_url, ct2)
                 markdown, inv = sanitize_text(raw_md)
                 sanitizer_stats = {"invisible_chars_removed": inv}
@@ -334,7 +406,9 @@ def extract_url(
 
     snippet = " ".join(markdown.split())[:240]
     body_chars = len(markdown.strip())
-    thin_warning = body_chars < 200
+    readability = _assess_readability(title, markdown, is_document=is_doc_extracted)
+    thin_warning = body_chars < 200 or bool(readability["quarantined"])
+    preview_truncated = len(full_md) > max_chars
     data_payload: dict[str, object] = {
         "url": final_url,
         "requested_url": url,
@@ -342,9 +416,21 @@ def extract_url(
         "title": title,
         "chars": len(full_md),
         "body_chars": body_chars,
+        "raw_bytes": raw_bytes_len,
+        "raw_sha256": raw_sha256,
         "extraction_method": stage,
+        "readability_status": readability["readability_status"],
+        "challenge_detected": readability["challenge_detected"],
+        "quarantined": readability["quarantined"],
+        "quarantine_reason": readability["quarantine_reason"],
+        "reuse_rights": {
+            "content_signal": extra_meta.get("content_signal"),
+            "license_url": None,
+            "license_restriction": "unknown_web_page",
+        },
         "thin_or_empty_warning": thin_warning,
-        "truncated": len(full_md) > max_chars,
+        "truncated": preview_truncated,
+        "preview_truncated": preview_truncated,
     }
     data_payload.update(extra_meta)
     return Envelope(

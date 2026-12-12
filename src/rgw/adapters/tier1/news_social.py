@@ -297,6 +297,8 @@ def social_bluesky(query: str, limit: int = 10) -> Envelope:
             if url:
                 citations.append(Citation(url=url, title=f"@{author} ({likes}L)", fetched_at=now, snippet=text[:180]))
             md_lines.append(f"- @{author} ({likes}L): {text} — {url}")
+        actor_count = sum(1 for it in items if it.get("type") == "actor")
+        post_count = sum(1 for it in items if it.get("type") == "post")
         md = "\n".join(md_lines)
         return Envelope(
             ok=True,
@@ -305,7 +307,14 @@ def social_bluesky(query: str, limit: int = 10) -> Envelope:
             latency_ms=int((time.monotonic() - t0) * 1000),
             stage=stage,
             citations=citations,
-            data={"query": q, "count": len(items), "items": items, "fallback_reason": fallback_reason},
+            data={
+                "query": q,
+                "count": len(items),
+                "actor_count": actor_count,
+                "post_count": post_count,
+                "items": items,
+                "fallback_reason": fallback_reason,
+            },
             markdown=md,
         ).finalize()
     except Exception as exc:

@@ -206,7 +206,63 @@ def sec_form4_insiders(ticker_or_cik: str, limit: int = 10) -> Envelope:
     return sec_company_filings(ticker_or_cik, form="4", limit=limit).model_copy(update={"source": "sec.form4_insiders"})
 
 
-def sec_full_text_search(query: str, forms: str | None = None, limit: int = 10) -> Envelope:
+_SEC_SUBMISSION_MAX_BYTES = 12 * 1024 * 1024
+
+
+def _fetch_sec_submission_spans(submission_url: str, needle: str, timeout: float = 20.0) -> dict[str, Any]:
+    """Fetch complete SEC submission .txt and verify exact needle occurrences + character spans."""
+    import hashlib
+    import urllib.parse
+    q_clean = needle.strip().strip('"').strip("'")
+    parsed_u = urllib.parse.urlparse(submission_url)
+    if parsed_u.scheme != "https" or (parsed_u.hostname or "").lower() not in ("www.sec.gov", "sec.gov"):
+        return {"fetched": False, "complete": False, "reason": "host_not_allowed"}
+    try:
+        r = httpx.get(
+            submission_url,
+            headers={"User-Agent": SEC_IDENTITY, "Accept": "text/plain, */*"},
+            timeout=timeout,
+            follow_redirects=True,
+        )
+        if r.status_code != 200:
+            return {"fetched": False, "complete": False, "status_code": r.status_code, "reason": f"http_{r.status_code}"}
+        raw = r.content
+        truncated = len(raw) > _SEC_SUBMISSION_MAX_BYTES
+        body_bytes = raw[:_SEC_SUBMISSION_MAX_BYTES]
+        text = body_bytes.decode("utf-8", errors="replace")
+        spans: list[dict[str, Any]] = []
+        match_count = 0
+        if q_clean:
+            pat = re.compile(re.escape(q_clean), re.IGNORECASE)
+            for m in pat.finditer(text):
+                match_count += 1
+                if len(spans) < 5:
+                    start = max(0, m.start() - 120)
+                    end = min(len(text), m.end() + 180)
+                    excerpt = sanitize_text(" ".join(text[start:end].split()))[0]
+                    spans.append({"offset": m.start(), "end": m.end(), "excerpt": excerpt})
+        return {
+            "fetched": True,
+            "complete": not truncated,
+            "bytes_read": len(body_bytes),
+            "total_bytes": len(raw),
+            "sha256": hashlib.sha256(body_bytes).hexdigest(),
+            "match_count": match_count,
+            "needle": q_clean,
+            "matching_spans": spans,
+            "completeness_note": "complete_submission" if not truncated else "truncated_at_12mb_cap_absence_unproven",
+        }
+    except Exception as exc:
+        return {"fetched": False, "complete": False, "reason": sanitize_text(str(exc))[0][:200]}
+
+
+def sec_full_text_search(
+    query: str,
+    forms: str | None = None,
+    limit: int = 10,
+    fetch_full_text: bool = False,
+    max_fetch: int = 3,
+) -> Envelope:
     t0 = time.monotonic()
     params: dict[str, Any] = {"q": f'"{query}"' if " " in query and '"' not in query else query, "from": 0, "size": limit}
     if forms:
@@ -222,6 +278,8 @@ def sec_full_text_search(query: str, forms: str | None = None, limit: int = 10) 
         total_lbl = f"≥{total:,}" if relation == "gte" and isinstance(total, int) else str(total)
         now = utc_now_iso()
         items, citations, md_lines = [], [], [f"# SEC EDGAR Full-Text Search: {query}", f"Showing {len(hits)} of {total_lbl} matching filings.", ""]
+        fetch_cap = max(0, min(int(max_fetch), 10)) if fetch_full_text else 0
+        fetched_n = 0
         for h in hits:
             src = h.get("_source") or {}
             names = src.get("display_names") or []
@@ -231,11 +289,39 @@ def sec_full_text_search(query: str, forms: str | None = None, limit: int = 10) 
             adsh = src.get("adsh") or ""
             ciks = src.get("ciks") or []
             cik = str(ciks[0]).lstrip("0") if ciks else ""
-            url = f"https://www.sec.gov/Archives/edgar/data/{cik}/{adsh.replace('-', '')}/{adsh}-index.htm" if cik and adsh else "https://www.sec.gov/edgar/search/"
-            items.append({"entity": entity, "form": form, "file_date": fdate, "adsh": adsh, "url": url})
-            citations.append(Citation(url=url, title=f"{entity} — {form} ({fdate})", fetched_at=now))
-            md_lines.append(f"- {fdate} | {form} | {entity} | {url}")
+            cik_padded = cik.zfill(10) if cik.isdigit() else ""
+            adsh_nodash = adsh.replace("-", "")
+            index_url = f"https://www.sec.gov/Archives/edgar/data/{cik}/{adsh_nodash}/{adsh}-index.htm" if cik and adsh else "https://www.sec.gov/edgar/search/"
+            submission_url = f"https://www.sec.gov/Archives/edgar/data/{cik}/{adsh_nodash}/{adsh}.txt" if cik and adsh else None
+            rec: dict[str, Any] = {
+                "entity": entity,
+                "cik": cik or None,
+                "cik_padded": cik_padded or None,
+                "form": form,
+                "file_date": fdate,
+                "period_ending": src.get("period_ending") or None,
+                "adsh": adsh,
+                "url": index_url,
+                "index_url": index_url,
+                "submission_url": submission_url,
+            }
+            if fetch_full_text and submission_url and fetched_n < fetch_cap:
+                rec["full_text_check"] = _fetch_sec_submission_spans(submission_url, query)
+                rec["completeness_note"] = rec["full_text_check"].get("completeness_note", "fetch_failed")
+                fetched_n += 1
+            else:
+                rec["completeness_note"] = "index_only_not_fetched"
+            items.append(rec)
+            citations.append(Citation(url=submission_url or index_url, title=f"{entity} — {form} ({fdate})", fetched_at=now))
+            ft = rec.get("full_text_check")
+            ft_note = f" | matches={ft.get('match_count')} ({ft.get('completeness_note')})" if isinstance(ft, dict) and ft.get("fetched") else ""
+            md_lines.append(f"- {fdate} | {form} | {entity} (CIK {cik or 'n/a'}) | {index_url}{ft_note}")
         md = "\n".join(md_lines)
+        ft_complete = bool(
+            fetch_full_text
+            and fetched_n > 0
+            and all((it.get("full_text_check") or {}).get("complete") for it in items if isinstance(it.get("full_text_check"), dict))
+        )
         return Envelope(
             ok=True,
             source="sec.full_text_search",
@@ -243,7 +329,16 @@ def sec_full_text_search(query: str, forms: str | None = None, limit: int = 10) 
             latency_ms=int((time.monotonic() - t0) * 1000),
             stage="sec_efts",
             citations=citations,
-            data={"query": query, "total": total, "total_relation": relation, "items": items},
+            data={
+                "query": query,
+                "total": total,
+                "total_relation": relation,
+                "count": len(items),
+                "full_text_fetched": fetched_n,
+                "full_text_complete": ft_complete,
+                "completeness_note": "complete_fetched_submissions" if ft_complete else ("partial_or_failed_fetch" if fetch_full_text else "index_only_not_fetched"),
+                "items": items,
+            },
             markdown=md,
         ).finalize()
     except Exception as exc:
@@ -302,6 +397,9 @@ def _parse_gleif_record(rec: dict[str, Any]) -> dict[str, Any]:
         "other_names": other_names,
         "status": sanitize_text(str(ent.get("status") or ""))[0],
         "reg_status": sanitize_text(str(reg.get("status") or ""))[0] if reg.get("status") else None,
+        "registration_initial_date": sanitize_text(str(reg.get("initialRegistrationDate") or ""))[0] or None,
+        "registration_last_update": sanitize_text(str(reg.get("lastUpdateDate") or ""))[0] or None,
+        "registration_next_renewal": sanitize_text(str(reg.get("nextRenewalDate") or ""))[0] or None,
         "jurisdiction": sanitize_text(str(ent.get("jurisdiction") or ""))[0],
         "registration_authority_id": sanitize_text(str(reg_at.get("id") or ""))[0],
         "registration_number": sanitize_text(str(ent.get("registeredAs") or ""))[0],

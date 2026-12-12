@@ -45,6 +45,7 @@ class Envelope(BaseModel):
     stage: str | None = None
     raw_artifact_path: str | None = None
     sanitizer_stats: dict[str, int] = Field(default_factory=dict)
+    coverage: dict[str, Any] = Field(default_factory=dict)
     citations: list[Citation] = Field(default_factory=list)
     data: Any = None
     markdown: str | None = None

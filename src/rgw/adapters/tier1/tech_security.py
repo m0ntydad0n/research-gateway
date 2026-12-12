@@ -880,6 +880,27 @@ def _fetch_deps_dev(system: str, pkg: str) -> dict[str, Any]:
     }
 
 
+def _clean_pkg_url(val: Any) -> str | None:
+    if not isinstance(val, str):
+        return None
+    u = sanitize_text(val.strip())[0].strip()
+    if u.startswith("git+"):
+        u = u[4:]
+    return u if u.startswith(("http://", "https://")) else None
+
+
+def _pick_repo_url(project_urls: dict[str, str], fallback: str | None = None) -> str | None:
+    preferred = ("source", "repository", "source code", "code", "github", "homepage", "home")
+    lowered = {k.strip().lower(): v for k, v in project_urls.items() if v}
+    for key in preferred:
+        if key in lowered:
+            return lowered[key]
+    for v in project_urls.values():
+        if "github.com/" in v.lower() or "gitlab.com/" in v.lower():
+            return v
+    return fallback
+
+
 def registry_package(ecosystem: str, name: str) -> Envelope:
     t0 = time.monotonic()
     eco = ecosystem.strip().lower()
@@ -891,6 +912,15 @@ def registry_package(ecosystem: str, name: str) -> Envelope:
             r = httpx.get(url, timeout=15.0)
             r.raise_for_status()
             info = r.json().get("info") or {}
+            raw_purls_obj = info.get("project_urls")
+            raw_purls: dict[str, Any] = raw_purls_obj if isinstance(raw_purls_obj, dict) else {}
+            project_urls = {
+                sanitize_text(str(k))[0]: cleaned
+                for k, v in raw_purls.items()
+                if (cleaned := _clean_pkg_url(v))
+            }
+            raw_home = _clean_pkg_url(info.get("home_page"))
+            repo_url = _pick_repo_url(project_urls, fallback=raw_home)
             data = {
                 "ecosystem": "pypi",
                 "name": info.get("name"),
@@ -899,6 +929,8 @@ def registry_package(ecosystem: str, name: str) -> Envelope:
                 "license": info.get("license") or info.get("license_expression"),
                 "requires_python": info.get("requires_python"),
                 "home_page": info.get("project_url") or f"https://pypi.org/project/{pkg}/",
+                "project_urls": project_urls,
+                "repository_url": repo_url,
             }
         elif eco == "npm":
             url = f"https://registry.npmjs.org/{pkg}"
@@ -906,6 +938,18 @@ def registry_package(ecosystem: str, name: str) -> Envelope:
             r.raise_for_status()
             d = r.json()
             latest = (d.get("dist-tags") or {}).get("latest")
+            raw_repo = d.get("repository")
+            repo_str = raw_repo.get("url") if isinstance(raw_repo, dict) else raw_repo
+            repo_url = _clean_pkg_url(repo_str)
+            bugs_raw = d.get("bugs")
+            bugs_url = _clean_pkg_url(bugs_raw.get("url") if isinstance(bugs_raw, dict) else bugs_raw)
+            project_urls: dict[str, str] = {}
+            if (hp := _clean_pkg_url(d.get("homepage"))):
+                project_urls["Homepage"] = hp
+            if repo_url:
+                project_urls["Repository"] = repo_url
+            if bugs_url:
+                project_urls["Issues"] = bugs_url
             data = {
                 "ecosystem": "npm",
                 "name": d.get("name"),
@@ -913,12 +957,18 @@ def registry_package(ecosystem: str, name: str) -> Envelope:
                 "summary": sanitize_text(d.get("description") or "")[0],
                 "license": d.get("license"),
                 "home_page": f"https://www.npmjs.com/package/{pkg}",
+                "project_urls": project_urls,
+                "repository_url": repo_url,
             }
         elif eco in ("crates", "cargo", "rust"):
             url = f"https://crates.io/api/v1/crates/{pkg}"
             r = httpx.get(url, headers={"User-Agent": "rgw-research/0.1 (research-gateway)"}, timeout=15.0)
             r.raise_for_status()
             c = r.json().get("crate") or {}
+            project_urls = {}
+            for lbl, key in (("Repository", "repository"), ("Homepage", "homepage"), ("Documentation", "documentation")):
+                if (u := _clean_pkg_url(c.get(key))):
+                    project_urls[lbl] = u
             data = {
                 "ecosystem": "crates",
                 "name": c.get("name"),
@@ -926,6 +976,8 @@ def registry_package(ecosystem: str, name: str) -> Envelope:
                 "summary": sanitize_text(c.get("description") or "")[0],
                 "downloads": c.get("downloads"),
                 "home_page": f"https://crates.io/crates/{pkg}",
+                "project_urls": project_urls,
+                "repository_url": project_urls.get("Repository"),
             }
         elif eco in ("homebrew", "brew", "homebrew_cask", "cask"):
             is_cask = eco in ("homebrew_cask", "cask")
@@ -937,6 +989,12 @@ def registry_package(ecosystem: str, name: str) -> Envelope:
             analytics = b.get("analytics") or {}
             inst = analytics.get("install") or {}
             ver = b.get("version") if is_cask else ((b.get("versions") or {}).get("stable") or "")
+            project_urls = {}
+            if (hp := _clean_pkg_url(b.get("homepage"))):
+                project_urls["Homepage"] = hp
+            head_url = _clean_pkg_url(((b.get("urls") or {}).get("head") or {}).get("url"))
+            if head_url:
+                project_urls["Repository"] = head_url
             data = {
                 "ecosystem": f"homebrew_{kind}",
                 "name": b.get("token") if is_cask else b.get("name"),
@@ -947,6 +1005,8 @@ def registry_package(ecosystem: str, name: str) -> Envelope:
                 "installs_90d": (inst.get("90d") or {}).get(pkg),
                 "installs_365d": (inst.get("365d") or {}).get(pkg),
                 "home_page": b.get("homepage") or f"https://formulae.brew.sh/{kind}/{pkg}",
+                "project_urls": project_urls,
+                "repository_url": head_url,
             }
         elif eco in ("go", "golang", "maven", "java", "rubygems", "ruby", "nuget", "dotnet"):
             data = _fetch_deps_dev(_DEPS_DEV_SYSTEMS[eco], pkg)
@@ -959,7 +1019,7 @@ def registry_package(ecosystem: str, name: str) -> Envelope:
             fetched_at=now,
             latency_ms=int((time.monotonic() - t0) * 1000),
             stage=f"registry_{eco}",
-            citations=[Citation(url=data["home_page"], title=f"{data['name']} {data['version']}", fetched_at=now)],
+            citations=[Citation(url=str(data["home_page"] or ""), title=f"{data['name']} {data['version']}", fetched_at=now)],
             data=data,
             markdown=md,
         ).finalize()
