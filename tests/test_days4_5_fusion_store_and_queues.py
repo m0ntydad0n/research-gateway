@@ -39,7 +39,7 @@ from rgw.fusion.store import (
 # Day 4: Local DuckDB receipt/claim/diff store, join audit, revision-first clock
 # ---------------------------------------------------------------------------
 
-def test_day4_join_audit_catches_fanout_and_verifies_conserved_grain():
+def test_day4_join_audit_catches_fanout_and_verifies_conserved_grain(require_fusion):
     with FusionStore(":memory:") as store:
         store.con.execute("CREATE TEMP TABLE loans(id INT, lei VARCHAR, county VARCHAR, amt DECIMAL(18,2))")
         store.con.execute("INSERT INTO loans VALUES (1,'A','06037',100),(2,'A','06037',250),(3,'B','36061',400)")
@@ -74,7 +74,7 @@ def test_day4_join_audit_catches_fanout_and_verifies_conserved_grain():
         assert conserved.sum_delta == "0.000000"
 
 
-def test_day4_revision_first_clock_prevents_stale_revival_and_hides_unknown_and_withdrawn():
+def test_day4_revision_first_clock_prevents_stale_revival_and_hides_unknown_and_withdrawn(require_fusion):
     with FusionStore(":memory:") as store:
         r1, new1 = store.stage_receipt(source="s", request_key="k", content_sha256="sha1", observed_at="2026-01-01T00:00:00Z")
         r1_again, new2 = store.stage_receipt(source="s", request_key="k", content_sha256="sha1", observed_at="2026-01-02T00:00:00Z")
@@ -140,15 +140,36 @@ def test_day4_scoped_comparisons_origin_dedup_and_statistical_firewalls():
     assert split_conformal_quantile([1.0, 2.0, 3.0, 4.0, 5.0], alpha=0.10) == float("inf")
     assert split_conformal_quantile([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0], alpha=0.10) == 9.0
 
+
+def test_day4_duckdb_replay_controls(require_fusion):
     local_report = run_day4_controls(include_mini=False)
     assert local_report["local_checks"]["bitemporal_clock"]["at_2024_06_15_no_stale_revival"] is True
     assert local_report["local_checks"]["bitemporal_clock"]["receipt_replay_idempotent"] is True
     assert local_report["local_checks"]["bitemporal_clock"]["claim_replay_idempotent"] is True
 
 
+def test_remote_lake_uses_configured_mount_and_remote_python(monkeypatch):
+    from types import SimpleNamespace
+    from rgw.fusion import mini_lake
+
+    calls = []
+
+    def fake_run(cmd, **options):
+        calls.append((cmd, options["input"]))
+        return SimpleNamespace(returncode=0, stdout='RGW_JSON:{"ok":true,"columns":[],"rows":[]}', stderr="")
+
+    monkeypatch.setenv("RGW_MINI_LAKE_DIR", "/srv/example")
+    monkeypatch.setattr(mini_lake.subprocess, "run", fake_run)
+    result = mini_lake.run_mini_sql("SELECT count(*) FROM '@sample.parquet'", ssh_host="example.invalid")
+    assert result["ok"] and len(calls) == 1
+    cmd, sql = calls[0]
+    assert cmd[-2] == "example.invalid" and cmd[-1].startswith("python3 -c ")
+    assert sql == "SELECT count(*) FROM '/srv/example/sample.parquet'"
+
+
 def test_day4_mini_lake_sql_read_only_guard():
     expanded, tables = expand_lake_sql("SELECT COUNT(*) FROM '@hmda_lar_2024.parquet'")
-    assert "/Volumes/archive/pdw/lake/hmda_lar_2024.parquet" in expanded
+    assert "/data/lake/hmda_lar_2024.parquet" in expanded
     assert tables == ["hmda_lar_2024.parquet"]
     for bad in (
         "DROP TABLE x",
@@ -191,7 +212,7 @@ def test_day5_rdf_feed_parser_and_xlsx_sheet_inspector():
     assert classify_artifact_role(url="https://federalreserve.gov/feds/2026076pap.pdf") == "paper"
 
 
-def test_day5_lender_exception_dossier_reproduces_51_rows_with_cards_and_falsifiers(monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path):
+def test_day5_lender_exception_dossier_reproduces_51_rows_with_cards_and_falsifiers(require_fusion, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path):
     gw = Gateway(state_dir=tmp_path, daemon_url="")
 
     def fake_sql(sql: str) -> dict[str, Any]:
@@ -239,7 +260,7 @@ def test_day5_lender_exception_dossier_reproduces_51_rows_with_cards_and_falsifi
         assert cards[0]["receipt_ids"] and cards[0]["span_refs"] and "RA000744" in cards[0]["falsifier"]
 
 
-def test_day5_grant_exception_dossier_recovers_six_adjacent_cores_and_never_infers_uei(monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path):
+def test_day5_grant_exception_dossier_recovers_six_adjacent_cores_and_never_infers_uei(require_fusion, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path):
     gw = Gateway(state_dir=tmp_path, daemon_url="")
     cores_6 = ["U19AI110818", "U01HG011755", "UM1HG008895", "R01MH109903", "U54DK105566", "P50HG006193"]
 

@@ -1,4 +1,5 @@
 """Never let automated tests contact external provider networks."""
+import importlib.util
 import os
 import socket
 import pytest
@@ -16,6 +17,13 @@ def pytest_collection_modifyitems(config, items):
     for item in items:
         if "live" in item.keywords:
             item.add_marker(skip_live)
+
+
+@pytest.fixture
+def require_fusion():
+    """Only skip when the extra is absent. A broken DuckDB install must still fail."""
+    if importlib.util.find_spec("duckdb") is None:
+        pytest.skip("needs optional [fusion] extra")
 
 
 @pytest.fixture(autouse=True)

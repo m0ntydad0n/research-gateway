@@ -380,8 +380,9 @@ def test_b14_gdelt_fallback_honours_timespan(monkeypatch):
     assert env.ok and "when%3A1d" in seen[-1] and env.data["timespan_applied"] is True
     assert "last 1d" in env.markdown and "GDELT unavailable: HTTP 429" in env.markdown
     env = news_social.news_gdelt("okapi", limit=5, timespan="3m")
-    assert "when" not in seen[-1] and env.data["timespan_applied"] is False
-    assert "NOT applied" in env.markdown
+    # An unsupported window must not expand into an unrestricted RSS query.
+    assert len(seen) == 1 and not env.ok and env.stage == "unsupported_rss_window"
+    assert "3m" in (env.error or "") and not env.citations
 
 
 def test_b15_bluesky_fallback_is_labelled_as_not_a_post_search(monkeypatch):

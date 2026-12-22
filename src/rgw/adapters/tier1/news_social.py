@@ -20,6 +20,7 @@ from typing import Any
 import httpx
 
 from rgw.core.models import Citation, Envelope, utc_now_iso
+from rgw.core.replies import SearchPage, records, web_link
 from rgw.core.sanitizer import sanitize_text
 
 UA = {"User-Agent": "Mozilla/5.0 (compatible; rgw-research/0.1)"}
@@ -50,12 +51,8 @@ def web_wayback_cdx(url: str, limit: int = 15, from_year: str | None = None) -> 
             citations.append(Citation(url=arch_url, title=f"Wayback {ts[:8]}: {orig}", fetched_at=now))
             md_lines.append(f"- {ts[:4]}-{ts[4:6]}-{ts[6:8]} | {mime} | {arch_url}")
         md = "\n".join(md_lines)
-        return Envelope(
-            ok=True,
-            source="web.wayback_cdx",
-            fetched_at=now,
-            latency_ms=int((time.monotonic() - t0) * 1000),
-            stage="wayback_cdx",
+        return Envelope.success(
+            "web.wayback_cdx", "wayback_cdx", started=t0, fetched_at=now,
             citations=citations,
             data={"url": url, "count": len(items), "items": items},
             markdown=md,
@@ -64,8 +61,14 @@ def web_wayback_cdx(url: str, limit: int = 15, from_year: str | None = None) -> 
         return Envelope(ok=False, source="web.wayback_cdx", latency_ms=int((time.monotonic() - t0) * 1000), error=str(exc)).finalize()
 
 
+def _required_text(value: object, label: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"Invalid or missing {label}")
+    return value.strip()
+
+
 def news_gdelt(query: str, limit: int = 10, timespan: str = "30d") -> Envelope:
-    """Global news search via GDELT 2.0 Doc API with automatic Google News RSS fallback on 429/timeout."""
+    """Search GDELT 2.0 Doc API, falling back to Google News RSS on failure."""
     t0 = time.monotonic()
     now = utc_now_iso()
     try:
@@ -76,68 +79,74 @@ def news_gdelt(query: str, limit: int = 10, timespan: str = "30d") -> Envelope:
             timeout=6.0,
         )
         if r.status_code == 200:
-            arts = (r.json().get("articles") or [])[:limit]
+            raw = r.json()
+            if raw == {}:
+                return Envelope(ok=False, source="news.gdelt", stage="ambiguous_response",
+                                error="GDELT omitted articles; match count unknown. RSS not substituted.").finalize()
+            page = SearchPage(raw, "articles", limit)
             items, citations, md_lines = [], [], [f"# GDELT News ({timespan}): {query}", ""]
-            for a in arts:
-                title = sanitize_text(a.get("title") or "")[0]
-                url = a.get("url") or ""
+            for a in page.rows:
+                url = web_link(a.get("url"))
+                if not url:
+                    continue
+                title = sanitize_text(page.label(a.get("title"), url))[0]
                 dom = a.get("domain") or ""
-                seen = (a.get("seendate") or "")[:8]
+                seen = str(a.get("seendate") or "")[:8]
                 items.append({"title": title, "domain": dom, "seendate": seen, "language": a.get("language"), "url": url})
                 citations.append(Citation(url=url, title=f"{title} ({dom})", fetched_at=now))
                 md_lines.append(f"- [{seen}] {title} ({dom}) — {url}")
-            md = "\n".join(md_lines)
-            return Envelope(
-                ok=True,
-                source="news.gdelt",
-                fetched_at=now,
-                latency_ms=int((time.monotonic() - t0) * 1000),
-                stage="gdelt_doc",
+            return Envelope.success(
+                "news.gdelt", "gdelt_doc", started=t0, fetched_at=now,
                 citations=citations,
-                data={"query": query, "count": len(items), "items": items},
-                markdown=md,
+                data={"query": query, **page.summary(items, md_lines)},
+                markdown="\n".join(md_lines),
             ).finalize()
         gdelt_error = f"HTTP {r.status_code}"
     except Exception as exc:
         gdelt_error = str(exc)[:200]
 
-    # Fallback: Google News RSS (fast, zero-key, no 429). It only understands `when:` in
-    # hours/days, so any other timespan is reported as NOT applied rather than silently dropped.
-    m = re.fullmatch(r"(\d+)\s*(h|hours?|d|days?)", (timespan or "").strip().lower())
-    when = f"{m.group(1)}{m.group(2)[0]}" if m else None
-    rss_q = f"{query} when:{when}" if when else query
-    window = f"last {when}" if when else f"timespan {timespan!r} NOT applied — any date"
+    # Never silently broaden the time window when switching providers.
+    m = re.fullmatch(r"([1-9]\d*)\s*(h|hours?|d|days?)", (timespan or "").strip().lower())
+    if not m:
+        return Envelope(ok=False, source="news.gdelt", stage="unsupported_rss_window",
+                        error=f"GDELT unavailable: {gdelt_error}; RSS cannot honor {timespan!r}.").finalize()
+    when = f"{m.group(1)}{m.group(2)[0]}"
+    rss_q = f"{query} when:{when}"
+    window = f"last {when}"
     try:
         rss_url = f"https://news.google.com/rss/search?q={urllib.parse.quote(rss_q)}&hl=en-US&gl=US&ceid=US:en"
         r2 = httpx.get(rss_url, headers={"User-Agent": "Mozilla/5.0"}, timeout=12.0, follow_redirects=True)
         r2.raise_for_status()
         root = ET.fromstring(r2.text)
+        channel = root.find("channel")
+        if root.tag != "rss" or channel is None or root.find(".//error") is not None or root.find(".//errors") is not None:
+            raise ValueError("Invalid Google News RSS channel")
         items, citations, md_lines = [], [], [
             f"# News Search (Google News RSS fallback, GDELT unavailable: {gdelt_error}; {window}): {query}", ""]
-        for item in root.findall("./channel/item")[:limit]:
-            title = sanitize_text(item.findtext("title", "") or "")[0]
-            link = (item.findtext("link", "") or "").strip()
+        entries = channel.findall("item")
+        page = SearchPage({"items": [{"entry": e} for e in entries]}, "items", limit)
+        for row in page.rows:
+            item = row["entry"]
+            link = web_link(item.findtext("link"))
+            if not link:
+                continue
+            title = sanitize_text(page.label(item.findtext("title"), link))[0]
             pub = (item.findtext("pubDate", "") or "")[:16]
             src_el = item.find("source")
             dom = src_el.text if src_el is not None and src_el.text else "news.google.com"
             items.append({"title": title, "domain": dom, "published": pub, "url": link})
-            if link:
-                citations.append(Citation(url=link, title=f"{title} ({dom})", fetched_at=now))
+            citations.append(Citation(url=link, title=f"{title} ({dom})", fetched_at=now))
             md_lines.append(f"- [{pub}] {title} ({dom}) — {link}")
-        md = "\n".join(md_lines)
-        return Envelope(
-            ok=True,
-            source="news.gdelt",
-            fetched_at=now,
-            latency_ms=int((time.monotonic() - t0) * 1000),
-            stage="google_news_rss",
+        return Envelope.success(
+            "news.gdelt", "google_news_rss", started=t0, fetched_at=now,
             citations=citations,
-            data={"query": query, "count": len(items), "items": items, "timespan": timespan,
-                  "timespan_applied": bool(when), "fallback_reason": f"GDELT unavailable: {gdelt_error}"},
-            markdown=md,
+            data={"query": query, **page.summary(items, md_lines), "timespan": timespan,
+                  "timespan_applied": True, "fallback_reason": f"GDELT unavailable: {gdelt_error}"},
+            markdown="\n".join(md_lines),
         ).finalize()
     except Exception as exc:
-        return Envelope(ok=False, source="news.gdelt", latency_ms=int((time.monotonic() - t0) * 1000), error=str(exc)).finalize()
+        return Envelope(ok=False, source="news.gdelt", latency_ms=int((time.monotonic() - t0) * 1000),
+                        error=f"GDELT unavailable: {gdelt_error}; Google News RSS failed: {exc}").finalize()
 
 
 def _extract_yt_id(video_id_or_url: str) -> str:
@@ -169,12 +178,8 @@ def social_youtube_transcript(video: str, lang: str = "en", max_chars: int = 200
         truncated = len(md) > max_chars
         if truncated:
             md = md[:max_chars] + f"\n\n[... truncated at {max_chars} chars; {len(segments)} segments total — raise max_chars for the rest]"
-        return Envelope(
-            ok=True,
-            source="social.youtube_transcript",
-            fetched_at=now,
-            latency_ms=int((time.monotonic() - t0) * 1000),
-            stage="youtube_transcript_api",
+        return Envelope.success(
+            "social.youtube_transcript", "youtube_transcript_api", started=t0, fetched_at=now,
             citations=[Citation(url=url, title=f"YouTube {vid}", fetched_at=now)],
             data={"video_id": vid, "segments_count": len(segments), "url": url, "truncated": truncated},
             markdown=md,
@@ -226,18 +231,33 @@ def social_reddit_public(query: str, subreddit: str | None = None, limit: int = 
                 citations.append(Citation(url=link, title=f"r/{sr} ({score}p/{cmts}c): {title}", fetched_at=now, snippet=snippet))
             md_lines.append(f"- [r/{sr} {score}p/{cmts}c] {title} — {link}")
         md = "\n".join(md_lines)
-        return Envelope(
-            ok=True,
-            source="social.reddit_public",
-            fetched_at=now,
-            latency_ms=int((time.monotonic() - t0) * 1000),
-            stage=stage,
+        return Envelope.success(
+            "social.reddit_public", stage, started=t0, fetched_at=now,
             citations=citations,
             data={"query": query, "subreddit": sub, "count": len(items), "items": items},
             markdown=md,
         ).finalize()
     except Exception as exc:
         return Envelope(ok=False, source="social.reddit_public", latency_ms=int((time.monotonic() - t0) * 1000), error=str(exc)).finalize()
+
+
+def _bluesky_posts(response: httpx.Response, limit: int, *, feed: bool,
+                    lines: list[str]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    if response.status_code != 200:
+        raise ValueError(f"Bluesky HTTP {response.status_code}")
+    page = SearchPage(response.json(), "feed" if feed else "posts", limit)
+    posts = []
+    for row in page.rows:
+        post = row.get("post") if feed else row
+        if not isinstance(post, dict) or not isinstance(post.get("author"), dict) or not isinstance(post.get("record"), dict):
+            continue
+        uri, handle = post.get("uri"), post["author"].get("handle")
+        if not isinstance(uri, str) or not uri.strip() or not isinstance(handle, str) or not handle.strip():
+            continue
+        if isinstance(post["record"].get("text"), str):
+            posts.append(post)
+    summary = page.summary(posts, lines)
+    return posts, {k: v for k, v in summary.items() if k not in ("count", "items")}
 
 
 def social_bluesky(query: str, limit: int = 10) -> Envelope:
@@ -249,30 +269,28 @@ def social_bluesky(query: str, limit: int = 10) -> Envelope:
     try:
         items, citations, md_lines = [], [], [f"# Bluesky: {q}", ""]
         stage = "bsky_search_posts"
+        details: dict[str, Any] = {}
         fallback_reason: str | None = None
         # Direct handle/actor lookup if starts with @ or looks like a domain handle
         if q.startswith("@") or ("." in q and " " not in q):
             actor = q.lstrip("@")
             r = httpx.get("https://public.api.bsky.app/xrpc/app.bsky.feed.getAuthorFeed", params={"actor": actor, "limit": min(20, limit)}, headers=hdrs, timeout=12.0)
-            r.raise_for_status()
             stage = "bsky_author_feed"
-            posts = [f.get("post") or {} for f in (r.json().get("feed") or [])[:limit]]
+            posts, details = _bluesky_posts(r, limit, feed=True, lines=md_lines)
         else:
             r = httpx.get("https://public.api.bsky.app/xrpc/app.bsky.feed.searchPosts", params={"q": q, "limit": min(25, limit)}, headers=hdrs, timeout=10.0)
             if r.status_code == 200:
-                posts = (r.json().get("posts") or [])[:limit]
+                posts, details = _bluesky_posts(r, limit, feed=False, lines=md_lines)
             else:
                 # Public AppView requires auth for searchPosts; fall back to searchActors + top actor's public feed
                 stage = "bsky_actors_and_feed"
-                fallback_reason = (f"searchPosts HTTP {r.status_code}: post search unavailable without auth; "
-                                   "showing matching accounts and the top account's recent posts (not a post search)")
-                md_lines.insert(1, f"⚠ {fallback_reason}")
+                fallback_reason = f"searchPosts HTTP {r.status_code}: account matches (not a post search)"
                 ra = httpx.get("https://public.api.bsky.app/xrpc/app.bsky.actor.searchActors", params={"q": q, "limit": min(5, limit)}, headers=hdrs, timeout=12.0)
                 ra.raise_for_status()
-                actors = ra.json().get("actors") or []
+                actors = records(ra.json(), "actors", required=("handle",))
                 posts = []
                 for a in actors[:3]:
-                    h = a.get("handle") or ""
+                    h = _required_text(a["handle"], "Bluesky actor handle")
                     dn = sanitize_text(a.get("displayName") or h)[0]
                     bio = sanitize_text((a.get("description") or "").replace("\n", " "))[0][:180]
                     purl = f"https://bsky.app/profile/{h}"
@@ -280,36 +298,37 @@ def social_bluesky(query: str, limit: int = 10) -> Envelope:
                     citations.append(Citation(url=purl, title=f"@{h} ({dn})", fetched_at=now, snippet=bio))
                     md_lines.append(f"- Account @{h} ({dn}): {bio} — {purl}")
                 if actors:
-                    top_actor = actors[0].get("handle")
-                    rf = httpx.get("https://public.api.bsky.app/xrpc/app.bsky.feed.getAuthorFeed", params={"actor": top_actor, "limit": min(5, limit)}, headers=hdrs, timeout=10.0)
-                    if rf.status_code == 200:
-                        posts = [f.get("post") or {} for f in (rf.json().get("feed") or [])[:5]]
+                    try:
+                        rf = httpx.get(
+                            "https://public.api.bsky.app/xrpc/app.bsky.feed.getAuthorFeed",
+                            params={"actor": actors[0]["handle"], "limit": min(5, limit)}, headers=hdrs, timeout=10.0,
+                        )
+                        posts, details = _bluesky_posts(rf, min(5, limit), feed=True, lines=md_lines)
+                        fallback_reason += "; recent posts from the top account only"
+                    except Exception as exc:
+                        fallback_reason += f"; accounts only, getAuthorFeed failed: {str(exc)[:200]}"
+                md_lines.insert(1, f"⚠ {fallback_reason}")
 
         for p in posts:
-            author = (p.get("author") or {}).get("handle") or ""
-            rec = p.get("record") or {}
-            text = sanitize_text((rec.get("text") or "").replace("\n", " "))[0][:280]
-            uri = p.get("uri") or ""
-            rkey = uri.split("/")[-1] if uri else ""
-            url = f"https://bsky.app/profile/{author}/post/{rkey}" if author and rkey else ""
+            author = p["author"]["handle"]
+            rec = p["record"]
+            text = sanitize_text(rec["text"].replace("\n", " "))[0][:280]
+            rkey = p["uri"].split("/")[-1]
+            url = f"https://bsky.app/profile/{author}/post/{rkey}"
             likes = p.get("likeCount") or 0
             items.append({"type": "post", "handle": author, "likes": likes, "text": text, "created_at": rec.get("createdAt"), "url": url})
-            if url:
-                citations.append(Citation(url=url, title=f"@{author} ({likes}L)", fetched_at=now, snippet=text[:180]))
+            citations.append(Citation(url=url, title=f"@{author} ({likes}L)", fetched_at=now, snippet=text[:180]))
             md_lines.append(f"- @{author} ({likes}L): {text} — {url}")
         actor_count = sum(1 for it in items if it.get("type") == "actor")
         post_count = sum(1 for it in items if it.get("type") == "post")
         md = "\n".join(md_lines)
-        return Envelope(
-            ok=True,
-            source="social.bluesky",
-            fetched_at=now,
-            latency_ms=int((time.monotonic() - t0) * 1000),
-            stage=stage,
+        return Envelope.success(
+            "social.bluesky", stage, started=t0, fetched_at=now,
             citations=citations,
             data={
                 "query": q,
                 "count": len(items),
+                **details,
                 "actor_count": actor_count,
                 "post_count": post_count,
                 "items": items,
@@ -339,12 +358,8 @@ def crypto_defillama(query: str, limit: int = 10) -> Envelope:
             citations.append(Citation(url=url, title=f"{p.get('name')} (${tvl}M TVL)", fetched_at=now))
             md_lines.append(f"- {p.get('name')} ({p.get('category')}): ${tvl}M TVL — {url}")
         md = "\n".join(md_lines)
-        return Envelope(
-            ok=True,
-            source="crypto.defillama",
-            fetched_at=now,
-            latency_ms=int((time.monotonic() - t0) * 1000),
-            stage="defillama",
+        return Envelope.success(
+            "crypto.defillama", "defillama", started=t0, fetched_at=now,
             citations=citations,
             data={"query": query, "count": len(items), "items": items},
             markdown=md,
@@ -373,12 +388,8 @@ def prediction_polymarket(query: str, limit: int = 10) -> Envelope:
             citations.append(Citation(url=url, title=q, fetched_at=now))
             md_lines.append(f"- {q} | Vol: ${vol:,.0f} | Prices: {prices} — {url}")
         md = "\n".join(md_lines)
-        return Envelope(
-            ok=True,
-            source="prediction.polymarket",
-            fetched_at=now,
-            latency_ms=int((time.monotonic() - t0) * 1000),
-            stage="polymarket_gamma",
+        return Envelope.success(
+            "prediction.polymarket", "polymarket_gamma", started=t0, fetched_at=now,
             citations=citations,
             data={"query": query, "count": len(items), "items": items, "scope": scope},
             markdown=md,

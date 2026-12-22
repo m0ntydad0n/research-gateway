@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import os
 import pathlib
-from typing import Any
+from typing import Any, TypeGuard
 
 from rgw.core.models import Envelope, utc_now_iso
 from rgw.core.source_tiers import classify_source_tier
@@ -54,7 +54,7 @@ def resolve_rgw_ledger_path(explicit: pathlib.Path | str | None = None) -> pathl
     return None
 
 
-def _is_web_url(u: Any) -> bool:
+def _is_web_url(u: Any) -> TypeGuard[str]:
     return isinstance(u, str) and (u.startswith("http://") or u.startswith("https://"))
 
 
@@ -126,7 +126,9 @@ def register_envelope_to_ledger(
 
     def _upgrade(existing: dict[str, Any], cand: dict[str, Any]) -> None:
         # Upgrade metadata without changing assigned ID
-        if cand["title"] and not existing.get("title"):
+        current = existing.get("title") or ""
+        placeholder = str(current).startswith("[untitled]")
+        if cand["title"] and (not current or (placeholder and not cand["title"].startswith("[untitled]"))):
             existing["title"] = cand["title"]
         if cand["source_tier"] and not existing.get("source_tier"):
             existing["source_tier"] = cand["source_tier"]

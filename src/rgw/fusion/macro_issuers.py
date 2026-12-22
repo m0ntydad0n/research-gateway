@@ -372,7 +372,7 @@ def recipe_macro_issuers(
                 }
                 if feed_env.ok and spec["url"] not in seen_urls:
                     seen_urls.add(spec["url"])
-                    citations.append(Citation(url=spec["url"], title=spec["name"], source=f"macro_issuer.{key}", fetched_at=now))
+                    citations.append(Citation(url=spec["url"], title=spec["name"], fetched_at=now))
                 sections.append(f"## {spec['name']} ({len(enriched)} items)")
                 for it in enriched:
                     sections.append(f"- [{it['artifact_role']}] {it.get('title')} — {it.get('url')}")
@@ -382,7 +382,7 @@ def recipe_macro_issuers(
                 issuer_results[key] = {"name": spec["name"], "kind": kind, **res, "count": len(res.get("items") or [])}
                 if res.get("ok") and spec["url"] not in seen_urls:
                     seen_urls.add(spec["url"])
-                    citations.append(Citation(url=spec["url"], title=spec["name"], source=f"macro_issuer.{key}", fetched_at=now))
+                    citations.append(Citation(url=spec["url"], title=spec["name"], fetched_at=now))
                 sections.append(f"## {spec['name']} ({len(res.get('items') or [])} links)")
                 for it in res.get("items") or []:
                     sections.append(f"- [{it['artifact_role']}] {it.get('title')} — {it.get('url')}")
@@ -394,7 +394,7 @@ def recipe_macro_issuers(
                     for it in res.get("items") or []:
                         if it.get("url") and it["url"] not in seen_urls:
                             seen_urls.add(it["url"])
-                            citations.append(Citation(url=it["url"], title=it.get("title") or spec["name"], source="macro_issuer.worldbank_okr", fetched_at=now))
+                            citations.append(Citation(url=it["url"], title=it.get("title") or spec["name"], fetched_at=now))
                 sections.append(f"## {spec['name']} (query={query!r}, {len(res.get('items') or [])} items)")
                 for it in res.get("items") or []:
                     sections.append(f"- {it.get('title')} ({it.get('issued')}) — {it.get('url')}")

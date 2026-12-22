@@ -29,6 +29,7 @@ dev = [
     "pytest-asyncio>=0.24.0",
     "build>=1.2",
     "pip-audit>=2.7",
+    "ty==0.0.112",
 ]
 scrapling = [
     "scrapling>=0.3.0",
@@ -50,6 +51,13 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/rgw"]
+
+[tool.ty.environment]
+# merge_ledgers also runs as a standalone script beside sources.py.
+extra-paths = ["src", "src/rgw/research"]
+
+[tool.ty.rules]
+pydantic-discarded-extra-argument = "error"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

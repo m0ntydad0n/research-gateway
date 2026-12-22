@@ -196,7 +196,9 @@ class SpendLedger:
                 """,
                 (run_id, source, provider, tier, est_micros, now_iso, day_utc),
             )
-            res_id = int(cur.lastrowid)
+            res_id = cur.lastrowid
+            if res_id is None:
+                raise RuntimeError("Reservation insert returned no identifier")
             conn.execute("COMMIT")
             return res_id
         except Exception:

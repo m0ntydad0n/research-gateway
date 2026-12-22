@@ -269,12 +269,8 @@ def macro_global(
                     pairs = ", ".join(f"{k}:{v}" for k, v in list(row.items())[:6])
                     md_lines.append(f"- {dt}: {pairs}")
             cit_url = str(r.url)
-            return Envelope(
-                ok=True,
-                source=src,
-                fetched_at=now,
-                latency_ms=int((time.monotonic() - t0) * 1000),
-                stage="frankfurter_fx",
+            return Envelope.success(
+                src, "frankfurter_fx", started=t0, fetched_at=now,
                 citations=[Citation(url=cit_url, title=f"Frankfurter ECB FX ({base_c})", fetched_at=now)],
                 data={"provider": "fx", "base": base_c, "count": len(items), "items": items},
                 markdown="\n".join(md_lines),
@@ -314,12 +310,8 @@ def macro_global(
                 items.append(rec)
                 md_lines.append(f"- {rec['year']} ({rec['iso3']}): {rec['value']}")
             cit_url = f"https://data.worldbank.org/indicator/{ind_id}?locations={ctry.split(';')[0]}"
-            return Envelope(
-                ok=True,
-                source=src,
-                fetched_at=now,
-                latency_ms=int((time.monotonic() - t0) * 1000),
-                stage="worldbank_v2",
+            return Envelope.success(
+                src, "worldbank_v2", started=t0, fetched_at=now,
                 citations=[Citation(url=cit_url, title=f"World Bank {ind_id} ({ctry})", fetched_at=now)],
                 data={"provider": "worldbank", "indicator": ind_id, "country": ctry, "count": len(items), "items": items},
                 markdown="\n".join(md_lines),
@@ -353,12 +345,8 @@ def macro_global(
             for it in items:
                 md_lines.append(f"- {it['year']}: {it['value']}")
             cit_url = f"https://www.imf.org/external/datamapper/{ind_id}@WEO/{ctry}"
-            return Envelope(
-                ok=True,
-                source=src,
-                fetched_at=now,
-                latency_ms=int((time.monotonic() - t0) * 1000),
-                stage="imf_datamapper",
+            return Envelope.success(
+                src, "imf_datamapper", started=t0, fetched_at=now,
                 citations=[Citation(url=cit_url, title=f"IMF WEO {ind_id} ({ctry})", fetched_at=now)],
                 data={"provider": "imf", "indicator": ind_id, "country": ctry, "count": len(items), "items": items},
                 markdown="\n".join(md_lines),
@@ -405,12 +393,8 @@ def macro_global(
             md_lines = [f"# {prov.upper()} SDMX: {label}", ""]
             for it in items:
                 md_lines.append(f"- {it['period']}: {it['value']}")
-            return Envelope(
-                ok=True,
-                source=src,
-                fetched_at=now,
-                latency_ms=int((time.monotonic() - t0) * 1000),
-                stage=f"{prov}_sdmx",
+            return Envelope.success(
+                src, f"{prov}_sdmx", started=t0, fetched_at=now,
                 citations=[Citation(url=cit_url, title=f"{prov.upper()} {label}", fetched_at=now)],
                 data={"provider": prov, "series": series_path, "count": len(items), "items": items},
                 markdown="\n".join(md_lines),
@@ -499,12 +483,8 @@ def finance_regulators(
                 url = f"https://banks.data.fdic.gov/bankfind-suite/bankfind/details/{cnum}" if cnum else "https://banks.data.fdic.gov/"
                 citations.append(Citation(url=url, title=f"FDIC CERT {cnum}: {name}", fetched_at=now))
                 md_lines.append(f"- {name} (CERT {cnum}, {loc}, assets=${asset_k}k, deposits=${dep_k}k) — {url}")
-            return Envelope(
-                ok=True,
-                source=src,
-                fetched_at=now,
-                latency_ms=int((time.monotonic() - t0) * 1000),
-                stage="fdic_institutions",
+            return Envelope.success(
+                src, "fdic_institutions", started=t0, fetched_at=now,
                 citations=citations,
                 data={"dataset": ds, "total": (raw.get("meta") or {}).get("total"), "count": len(items), "items": items},
                 markdown="\n".join(md_lines),
@@ -545,12 +525,8 @@ def finance_regulators(
                     f"net_inc=${rec['net_income_thousands_usd']}k, ROA={rec['roa_pct']}%, ROE={rec['roe_pct']}%"
                 )
             url = f"https://banks.data.fdic.gov/bankfind-suite/bankfind/details/{cert_clean}"
-            return Envelope(
-                ok=True,
-                source=src,
-                fetched_at=now,
-                latency_ms=int((time.monotonic() - t0) * 1000),
-                stage="fdic_financials",
+            return Envelope.success(
+                src, "fdic_financials", started=t0, fetched_at=now,
                 citations=[Citation(url=url, title=f"FDIC Financials CERT {cert_clean}", fetched_at=now)],
                 data={"dataset": ds, "cert": cert_clean, "count": len(items), "items": items},
                 markdown="\n".join(md_lines),
@@ -599,12 +575,8 @@ def finance_regulators(
                 items.append(rec)
                 citations.append(Citation(url=url, title=f"CFPB #{cid}: {comp} — {issue}", fetched_at=now))
                 md_lines.append(f"- [{dt}] {comp} | {prod} — {issue} ({resp_str}) | {url}")
-            return Envelope(
-                ok=True,
-                source=src,
-                fetched_at=now,
-                latency_ms=int((time.monotonic() - t0) * 1000),
-                stage="cfpb_complaints",
+            return Envelope.success(
+                src, "cfpb_complaints", started=t0, fetched_at=now,
                 citations=citations,
                 data={"dataset": ds, "query": q_clean, "total": total, "count": len(items), "items": items},
                 markdown="\n".join(md_lines),
@@ -639,12 +611,8 @@ def finance_regulators(
                     f"NonComm L/S={rec['noncomm_long']}/{rec['noncomm_short']}, Comm L/S={rec['comm_long']}/{rec['comm_short']}"
                 )
             url = "https://publicreporting.cftc.gov/stories/s/Commitments-of-Traders/r4w3-av2u/"
-            return Envelope(
-                ok=True,
-                source=src,
-                fetched_at=now,
-                latency_ms=int((time.monotonic() - t0) * 1000),
-                stage="cftc_cot",
+            return Envelope.success(
+                src, "cftc_cot", started=t0, fetched_at=now,
                 citations=[Citation(url=url, title="CFTC Commitments of Traders", fetched_at=now)],
                 data={"dataset": ds, "query": q_clean, "count": len(items), "items": items},
                 markdown="\n".join(md_lines),
@@ -685,12 +653,8 @@ def finance_regulators(
                     + (f" ({rec['market_participant']})" if rec["market_participant"] else "")
                 )
             url = "https://otctransparency.finra.org/otctransparency/"
-            return Envelope(
-                ok=True,
-                source=src,
-                fetched_at=now,
-                latency_ms=int((time.monotonic() - t0) * 1000),
-                stage="finra_otc",
+            return Envelope.success(
+                src, "finra_otc", started=t0, fetched_at=now,
                 citations=[Citation(url=url, title=f"FINRA OTC Transparency {sym_clean or 'Summary'}", fetched_at=now)],
                 data={"dataset": ds, "symbol": sym_clean, "count": len(items), "items": items},
                 markdown="\n".join(md_lines),
@@ -728,12 +692,8 @@ def finance_regulators(
                     f"- {rec['ticker']} | {rec['name']} | FIGI={rec['figi']} | {rec['security_type']} ({rec['exch_code']}, {rec['market_sector']})"
                 )
             url = "https://www.openfigi.com/"
-            return Envelope(
-                ok=True,
-                source=src,
-                fetched_at=now,
-                latency_ms=int((time.monotonic() - t0) * 1000),
-                stage="openfigi_v3",
+            return Envelope.success(
+                src, "openfigi_v3", started=t0, fetched_at=now,
                 citations=[Citation(url=url, title=f"OpenFIGI Mapping: {target}", fetched_at=now)],
                 data={"dataset": ds, "query": target, "id_type": id_type, "count": len(items), "items": items},
                 markdown="\n".join(md_lines),
@@ -793,12 +753,8 @@ def crypto_coingecko(
                 items.append(rec)
                 citations.append(Citation(url=url, title=f"{name} ({sym})", fetched_at=now))
                 md_lines.append(f"- {name} ({sym}, id={cid}, rank=#{rank}) — {url}")
-            return Envelope(
-                ok=True,
-                source=src,
-                fetched_at=now,
-                latency_ms=int((time.monotonic() - t0) * 1000),
-                stage="coingecko_search",
+            return Envelope.success(
+                src, "coingecko_search", started=t0, fetched_at=now,
                 citations=citations,
                 data={"mode": m, "query": q_clean, "count": len(items), "items": items},
                 markdown="\n".join(md_lines),
@@ -838,12 +794,8 @@ def crypto_coingecko(
             citations.append(Citation(url=url, title=f"{name} ({sym}): {price} {vs.upper()}", fetched_at=now))
             chg_s = f"{chg24:+.2f}%" if isinstance(chg24, (int, float)) else "n/a"
             md_lines.append(f"- {name} ({sym}): {price} {vs.upper()} ({chg_s} 24h, mcap={mcap}, vol={vol}) — {url}")
-        return Envelope(
-            ok=True,
-            source=src,
-            fetched_at=now,
-            latency_ms=int((time.monotonic() - t0) * 1000),
-            stage="coingecko_markets",
+        return Envelope.success(
+            src, "coingecko_markets", started=t0, fetched_at=now,
             citations=citations,
             data={"mode": m, "vs_currency": vs, "count": len(items), "items": items},
             markdown="\n".join(md_lines),
@@ -1071,12 +1023,8 @@ def market_quotes(
                     md_lines.append(
                         f"- {sym}: last={rec['last']} (bid={rec['bid']} / ask={rec['ask']}, chg={rec['net_pct_change']}%, vol={rec['volume']})"
                     )
-                return Envelope(
-                    ok=True,
-                    source=src,
-                    fetched_at=now,
-                    latency_ms=int((time.monotonic() - t0) * 1000),
-                    stage="schwab_quotes",
+                return Envelope.success(
+                    src, "schwab_quotes", started=t0, fetched_at=now,
                     citations=[Citation(url="https://developer.schwab.com/", title=f"Schwab Market Data Quotes: {', '.join(sym_list)}", fetched_at=now)],
                     data={"provider": "schwab", "mode": m, "count": len(items), "items": items},
                     markdown="\n".join(md_lines),
@@ -1112,12 +1060,8 @@ def market_quotes(
                     }
                     items.append(rec)
                     md_lines.append(f"- {dt_s}: O={rec['open']} H={rec['high']} L={rec['low']} C={rec['close']} V={rec['volume']}")
-                return Envelope(
-                    ok=True,
-                    source=src,
-                    fetched_at=now,
-                    latency_ms=int((time.monotonic() - t0) * 1000),
-                    stage="schwab_pricehistory",
+                return Envelope.success(
+                    src, "schwab_pricehistory", started=t0, fetched_at=now,
                     citations=[Citation(url="https://developer.schwab.com/", title=f"Schwab Price History: {primary}", fetched_at=now)],
                     data={"provider": "schwab", "mode": m, "symbol": primary, "count": len(items), "items": items},
                     markdown="\n".join(md_lines),
@@ -1152,12 +1096,8 @@ def market_quotes(
                         f"- {rec['symbol']} ({rec['description']}): mcap={rec['market_cap']}, P/E={rec['pe_ratio']}, "
                         f"EPS={rec['eps']}, div={rec['div_yield']}%, beta={rec['beta']}"
                     )
-                return Envelope(
-                    ok=True,
-                    source=src,
-                    fetched_at=now,
-                    latency_ms=int((time.monotonic() - t0) * 1000),
-                    stage="schwab_fundamentals",
+                return Envelope.success(
+                    src, "schwab_fundamentals", started=t0, fetched_at=now,
                     citations=[Citation(url="https://developer.schwab.com/", title=f"Schwab Fundamentals: {primary}", fetched_at=now)],
                     data={"provider": "schwab", "mode": m, "symbol": primary, "count": len(items), "items": items},
                     markdown="\n".join(md_lines),
@@ -1195,12 +1135,8 @@ def market_quotes(
                         md_lines.append(
                             f"- {side} {rec['expiration']} K={rec['strike']}: bid={rec['bid']} ask={rec['ask']} IV={rec['iv']} delta={rec['delta']} OI={rec['open_interest']}"
                         )
-            return Envelope(
-                ok=True,
-                source=src,
-                fetched_at=now,
-                latency_ms=int((time.monotonic() - t0) * 1000),
-                stage="schwab_options",
+            return Envelope.success(
+                src, "schwab_options", started=t0, fetched_at=now,
                 citations=[Citation(url="https://developer.schwab.com/", title=f"Schwab Options Chain: {primary}", fetched_at=now)],
                 data={"provider": "schwab", "mode": m, "symbol": primary, "underlying_price": raw.get("underlyingPrice"), "count": len(items), "items": items},
                 markdown="\n".join(md_lines),
@@ -1221,12 +1157,8 @@ def market_quotes(
                     rec = {"symbol": sym, "last": q.get("c"), "change": q.get("d"), "pct_change": q.get("dp"), "high": q.get("h"), "low": q.get("l"), "prev_close": q.get("pc")}
                     items.append(rec)
                     md_lines.append(f"- {sym}: last={rec['last']} ({rec['pct_change']}%, H={rec['high']} L={rec['low']})")
-                return Envelope(
-                    ok=True,
-                    source=src,
-                    fetched_at=now,
-                    latency_ms=int((time.monotonic() - t0) * 1000),
-                    stage="finnhub_quotes",
+                return Envelope.success(
+                    src, "finnhub_quotes", started=t0, fetched_at=now,
                     citations=[Citation(url="https://finnhub.io/", title=f"Finnhub Quotes: {', '.join(sym_list)}", fetched_at=now)],
                     data={"provider": "finnhub", "mode": m, "count": len(items), "items": items},
                     markdown="\n".join(md_lines),
@@ -1247,12 +1179,8 @@ def market_quotes(
                     "div_yield_pct": metric.get("dividendYieldIndicatedAnnual"),
                 }
                 md = f"# Finnhub Fundamentals: {primary}\n\n- P/E (TTM): {rec['pe_ttm']}, P/B: {rec['pb_annual']}, P/S: {rec['ps_ttm']}, Beta: {rec['beta']}, 52W: {rec['low_52w']}–{rec['high_52w']}"
-                return Envelope(
-                    ok=True,
-                    source=src,
-                    fetched_at=now,
-                    latency_ms=int((time.monotonic() - t0) * 1000),
-                    stage="finnhub_fundamentals",
+                return Envelope.success(
+                    src, "finnhub_fundamentals", started=t0, fetched_at=now,
                     citations=[Citation(url="https://finnhub.io/", title=f"Finnhub Metrics: {primary}", fetched_at=now)],
                     data={"provider": "finnhub", "mode": m, "symbol": primary, "items": [rec]},
                     markdown=md,
@@ -1278,12 +1206,8 @@ def market_quotes(
                 f"- {_clean(x.get('symbol'))}: price={x.get('price')}, chg={x.get('changePercentage')}%, mcap={x.get('marketCap')}"
                 for x in items
             ]
-            return Envelope(
-                ok=True,
-                source=src,
-                fetched_at=now,
-                latency_ms=int((time.monotonic() - t0) * 1000),
-                stage="fmp_quote",
+            return Envelope.success(
+                src, "fmp_quote", started=t0, fetched_at=now,
                 citations=[Citation(url="https://site.financialmodelingprep.com/", title=f"FMP Quote: {', '.join(sym_list)}", fetched_at=now)],
                 data={"provider": "fmp", "mode": m, "count": len(items), "items": items},
                 markdown="\n".join(md_lines),
@@ -1298,12 +1222,8 @@ def market_quotes(
                 f"- {_clean(x.get('companyName'))} ({_clean(x.get('sector'))}): price={x.get('price')}, mcap={x.get('marketCap')}, beta={x.get('beta')}"
                 for x in items if isinstance(x, dict)
             ]
-            return Envelope(
-                ok=True,
-                source=src,
-                fetched_at=now,
-                latency_ms=int((time.monotonic() - t0) * 1000),
-                stage="fmp_profile",
+            return Envelope.success(
+                src, "fmp_profile", started=t0, fetched_at=now,
                 citations=[Citation(url="https://site.financialmodelingprep.com/", title=f"FMP Profile: {primary}", fetched_at=now)],
                 data={"provider": "fmp", "mode": m, "count": len(items), "items": items},
                 markdown="\n".join(md_lines),

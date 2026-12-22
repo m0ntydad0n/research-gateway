@@ -138,7 +138,7 @@ def test_day6_osf_missing_file_hal_deposit_flag_and_alternate_blocks(monkeypatch
     assert bm["blocks"][2]["block_recall_ceiling_pct"] > bm["blocks"][0]["block_recall_ceiling_pct"]
 
 
-def test_day7_benchmark_gates_manifest_rollback_and_study_freeze(tmp_path: pathlib.Path):
+def test_day7_benchmark_gates_manifest_rollback_and_study_freeze(require_fusion, tmp_path: pathlib.Path):
     gw = Gateway(state_dir=tmp_path, daemon_url="")
     seeds = [
         {"field": "biomed", "doi": "10.1371/journal.pmed.0020124"},

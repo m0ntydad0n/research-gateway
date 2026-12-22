@@ -240,12 +240,8 @@ def social_reddit_search(
             if snippet:
                 md_lines.append(f"  {snippet[:180]}")
         md = "\n".join(md_lines)
-        return Envelope(
-            ok=True,
-            source="social.reddit_search",
-            fetched_at=now,
-            latency_ms=int((time.monotonic() - t0) * 1000),
-            stage=stage,
+        return Envelope.success(
+            "social.reddit_search", stage, started=t0, fetched_at=now,
             citations=citations,
             data={
                 "query": q,
@@ -422,12 +418,8 @@ def social_reddit_thread(
             md_lines.append(f"{indent}- ({cm['score']}p) {cm['body'].replace(chr(10), ' ')}")
         md = "\n".join(md_lines)
 
-        return Envelope(
-            ok=True,
-            source="social.reddit_thread",
-            fetched_at=now,
-            latency_ms=int((time.monotonic() - t0) * 1000),
-            stage=stage,
+        return Envelope.success(
+            "social.reddit_thread", stage, started=t0, fetched_at=now,
             citations=[Citation(url=url, title=f"r/{sr}: {title}", fetched_at=now, snippet=body[:200])],
             data={
                 "auth_mode": auth_mode,
@@ -599,12 +591,8 @@ def social_youtube_channel(
                 break
 
         md = "\n".join(md_lines)
-        return Envelope(
-            ok=True,
-            source="social.youtube_channel",
-            fetched_at=now,
-            latency_ms=int((time.monotonic() - t0) * 1000),
-            stage="youtube_innertube_browse",
+        return Envelope.success(
+            "social.youtube_channel", "youtube_innertube_browse", started=t0, fetched_at=now,
             citations=citations,
             data={"handle": h, "tab": tab_clean, "pages_fetched": pages, "count": len(items), "items": items},
             markdown=md,
@@ -664,12 +652,8 @@ def social_youtube_video(video: str, *, client: httpx.Client | None = None) -> E
         if desc:
             md_lines.append(desc)
         md = "\n".join(md_lines)
-        return Envelope(
-            ok=True,
-            source="social.youtube_video",
-            fetched_at=now,
-            latency_ms=int((time.monotonic() - t0) * 1000),
-            stage="youtube_watch_meta",
+        return Envelope.success(
+            "social.youtube_video", "youtube_watch_meta", started=t0, fetched_at=now,
             citations=[Citation(url=url, title=f"{title} ({author})", fetched_at=now, snippet=desc[:200])],
             data={
                 "video_id": vid,
@@ -750,12 +734,8 @@ def social_youtube_search(query: str, limit: int = 10, *, client: httpx.Client |
                 break
 
         md = "\n".join(md_lines)
-        return Envelope(
-            ok=True,
-            source="social.youtube_search",
-            fetched_at=now,
-            latency_ms=int((time.monotonic() - t0) * 1000),
-            stage="youtube_innertube_search",
+        return Envelope.success(
+            "social.youtube_search", "youtube_innertube_search", started=t0, fetched_at=now,
             citations=citations,
             data={"query": q, "count": len(items), "items": items},
             markdown=md,

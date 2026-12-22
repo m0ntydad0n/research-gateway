@@ -23,8 +23,9 @@ import httpx
 from bs4 import BeautifulSoup
 
 from rgw.adapters.search_providers import load_env_key
-from rgw.adapters.tier1.company_finance import _is_html_response, _sanitize_nested
+from rgw.adapters.tier1.company_finance import _sanitize_nested
 from rgw.core.models import Citation, Envelope, utc_now_iso
+from rgw.core.replies import is_html_response, parse_json_safe, records
 from rgw.core.sanitizer import sanitize_text, sanitize_markdown
 
 _GOV_UA = {"User-Agent": "ResearchGateway/0.1", "Accept": "application/json"}
@@ -91,26 +92,6 @@ def _strip_html(text: str) -> str:
     return sanitize_text(" ".join(text.split()))[0]
 
 
-def _parse_json_safe(resp: httpx.Response, label: str) -> Any:
-    """Reject silent HTTP 200 HTML error/key-missing traps before returning JSON."""
-    if _is_html_response(resp):
-        raise ValueError(f"{label} returned HTML instead of JSON (HTTP {resp.status_code})")
-    raw = resp.json()
-    if not isinstance(raw, dict) or raw.get("error") or raw.get("errors"):
-        raise ValueError(f"{label} returned an invalid response object")
-    return raw
-
-
-def _records(raw: dict, key: str, required: tuple[str, ...] = ()) -> list[dict]:
-    rows = raw.get(key)
-    if not isinstance(rows, list) or any(
-        not isinstance(row, dict) or any(row.get(k) in (None, "") for k in required)
-        for row in rows
-    ):
-        raise ValueError(f"Invalid or missing {key} records")
-    return rows
-
-
 def gov_federal_register(
     query: str = "",
     agency: str | None = None,
@@ -143,7 +124,7 @@ def gov_federal_register(
             url = f"https://www.federalregister.gov/api/v1/documents/{urllib.parse.quote(doc_num, safe='')}.json"
             r = httpx.get(url, headers=_GOV_UA, timeout=timeout)
             r.raise_for_status()
-            d = _parse_json_safe(r, "Federal Register")
+            d = parse_json_safe(r, "Federal Register")
             if d.get("document_number") != doc_num or not isinstance(d.get("title"), str) or not d["title"]:
                 raise ValueError("Federal Register document identity missing or mismatched")
             title = sanitize_text(d["title"])[0]
@@ -180,12 +161,8 @@ def gov_federal_register(
             if abstract:
                 md_lines.extend(["", abstract])
             md = "\n".join(md_lines)
-            return _finish(Envelope(
-                ok=True,
-                source="gov.federal_register",
-                fetched_at=now,
-                latency_ms=int((time.monotonic() - t0) * 1000),
-                stage="federal_register_doc",
+            return _finish(Envelope.success(
+                "gov.federal_register", "federal_register_doc", started=t0, fetched_at=now,
                 citations=[Citation(url=html_url, title=title, fetched_at=now)],
                 data=data,
                 markdown=md,
@@ -209,8 +186,8 @@ def gov_federal_register(
 
         r = httpx.get("https://www.federalregister.gov/api/v1/documents.json", params=params, headers=_GOV_UA, timeout=timeout)
         r.raise_for_status()
-        raw = _parse_json_safe(r, "Federal Register")
-        results = _records(raw, "results", ("document_number", "title"))
+        raw = parse_json_safe(r, "Federal Register")
+        results = records(raw, "results", ("document_number", "title"))
         shown = results[: max(1, min(limit, 50))]
         total = raw.get("count")
         # The API caps `count` at 10,000; report that as a lower bound.
@@ -240,12 +217,8 @@ def gov_federal_register(
             if abstract:
                 md_lines.append(f"  {abstract}")
         md = "\n".join(md_lines)
-        return _finish(Envelope(
-            ok=True,
-            source="gov.federal_register",
-            fetched_at=now,
-            latency_ms=int((time.monotonic() - t0) * 1000),
-            stage="federal_register_search",
+        return _finish(Envelope.success(
+            "gov.federal_register", "federal_register_search", started=t0, fetched_at=now,
             citations=citations,
             data={"query": q, "total_count": total, "count": len(items), "items": items},
             markdown=md,
@@ -261,8 +234,8 @@ def _load_ecfr_titles(timeout: float = 15.0) -> list[dict[str, Any]]:
         return cached
     r = httpx.get("https://www.ecfr.gov/api/versioner/v1/titles.json", headers=_GOV_UA, timeout=timeout)
     r.raise_for_status()
-    raw = _parse_json_safe(r, "eCFR titles")
-    titles = _records(raw, "titles", ("number", "name"))
+    raw = parse_json_safe(r, "eCFR titles")
+    titles = records(raw, "titles", ("number", "name"))
     if not titles:
         raise ValueError("Empty eCFR title index")
     _ECFR_TITLES_CACHE["titles"] = titles
@@ -320,12 +293,8 @@ def gov_ecfr(
                 md_lines.append(f"- Title {row['number']}: {row['name']} (up to date {row['up_to_date_as_of']})")
             url = "https://www.ecfr.gov/current"
             md = "\n".join(md_lines)
-            return _finish(Envelope(
-                ok=True,
-                source="gov.ecfr",
-                fetched_at=now,
-                latency_ms=int((time.monotonic() - t0) * 1000),
-                stage="ecfr_titles",
+            return _finish(Envelope.success(
+                "gov.ecfr", "ecfr_titles", started=t0, fetched_at=now,
                 citations=[Citation(url=url, title="eCFR Titles", fetched_at=now)],
                 data={"count": len(rows), "titles": rows},
                 markdown=md,
@@ -380,12 +349,8 @@ def gov_ecfr(
                 else f"https://www.ecfr.gov/on/{issue_date}/title-{t_int}/part-{urllib.parse.quote(prt, safe='.-')}"
             )
             md = f"# {label} (as of {issue_date})\nSource: {cite_url}\n\n{body}"
-            return _finish(Envelope(
-                ok=True,
-                source="gov.ecfr",
-                fetched_at=now,
-                latency_ms=int((time.monotonic() - t0) * 1000),
-                stage="ecfr_section",
+            return _finish(Envelope.success(
+                "gov.ecfr", "ecfr_section", started=t0, fetched_at=now,
                 citations=[Citation(url=cite_url, title=label, fetched_at=now)],
                 data={"title": t_int, "section": sec or None, "part": prt or None, "issue_date": issue_date, "url": cite_url, "text_chars": len(body)},
                 markdown=md,
@@ -406,8 +371,8 @@ def gov_ecfr(
                 params_s["agency_slugs[]"] = slugs
         r = httpx.get("https://www.ecfr.gov/api/search/v1/results", params=params_s, headers=_GOV_UA, timeout=timeout)
         r.raise_for_status()
-        raw = _parse_json_safe(r, "eCFR search")
-        results = _records(raw, "results", ("hierarchy",))
+        raw = parse_json_safe(r, "eCFR search")
+        results = records(raw, "results", ("hierarchy",))
         items, citations, md_lines = [], [], [f"# eCFR Search: {q or ag}", ""]
         # The API does not support title=; never imply a filtered page is exhaustive.
         coverage = "partial" if title is not None else "first_page"
@@ -449,12 +414,8 @@ def gov_ecfr(
         total = (raw.get("meta") or {}).get("total_count")
         md_lines.insert(1, f"Showing {len(items)} of {total if total is not None else 'unknown'} matches in current text (superseded versions excluded).")
         md = "\n".join(md_lines)
-        return _finish(Envelope(
-            ok=True,
-            source="gov.ecfr",
-            fetched_at=now,
-            latency_ms=int((time.monotonic() - t0) * 1000),
-            stage="ecfr_search",
+        return _finish(Envelope.success(
+            "gov.ecfr", "ecfr_search", started=t0, fetched_at=now,
             citations=citations,
             data={"query": q, "title_filter": title, "coverage": coverage, "upstream_rows_examined": len(results), "total_count": total, "count": len(items), "items": items},
             markdown=md,
@@ -515,8 +476,8 @@ def gov_usaspending(
         }
         r = httpx.post("https://api.usaspending.gov/api/v2/search/spending_by_award/", json=payload, headers=_GOV_UA, timeout=timeout)
         r.raise_for_status()
-        raw = _parse_json_safe(r, "USAspending")
-        rows = _records(raw, "results", ("Award ID", "Recipient Name"))
+        raw = parse_json_safe(r, "USAspending")
+        rows = records(raw, "results", ("Award ID", "Recipient Name"))
         has_more = (raw.get("page_metadata") or {}).get("hasNext")
         now = utc_now_iso()
         items, citations, md_lines = [], [], [f"# USAspending ({at}): {q or rec or ag} — top {len(rows)} by {amount_field} (desc)"]
@@ -553,12 +514,8 @@ def gov_usaspending(
             if desc:
                 md_lines.append(f"  {desc}")
         md = "\n".join(md_lines)
-        return _finish(Envelope(
-            ok=True,
-            source="gov.usaspending",
-            fetched_at=now,
-            latency_ms=int((time.monotonic() - t0) * 1000),
-            stage="usaspending_awards",
+        return _finish(Envelope.success(
+            "gov.usaspending", "usaspending_awards", started=t0, fetched_at=now,
             citations=citations,
             data={"award_type": at, "amount_field": amount_field, "sort": f"{amount_field} desc", "has_more": has_more, "count": len(items), "items": items},
             markdown=md,
@@ -596,11 +553,11 @@ def org_nonprofit_990(
             url = f"https://projects.propublica.org/nonprofits/api/v2/organizations/{ein_digits}.json"
             r = httpx.get(url, headers=_GOV_UA, timeout=timeout)
             r.raise_for_status()
-            raw = _parse_json_safe(r, "ProPublica Nonprofit Explorer")
+            raw = parse_json_safe(r, "ProPublica Nonprofit Explorer")
             org = raw.get("organization")
             if not isinstance(org, dict) or str(org.get("ein", "")).zfill(9) != ein_digits or not org.get("name"):
                 raise ValueError("Nonprofit organization identity missing or mismatched")
-            _records(raw, "filings_with_data", ("tax_prd_yr",))
+            records(raw, "filings_with_data", ("tax_prd_yr",))
             org_name = sanitize_text(str(org.get("name") or ein_digits))[0]
             org_url = f"https://projects.propublica.org/nonprofits/organizations/{ein_digits}"
             filings = []
@@ -631,12 +588,8 @@ def org_nonprofit_990(
                 if rec["pdf_url"]:
                     citations.append(Citation(url=str(rec["pdf_url"]), title=f"{org_name} FY{rec['tax_year']} Form 990 PDF", fetched_at=now))
             md = "\n".join(md_lines)
-            return _finish(Envelope(
-                ok=True,
-                source="org.nonprofit_990",
-                fetched_at=now,
-                latency_ms=int((time.monotonic() - t0) * 1000),
-                stage="propublica_990_org",
+            return _finish(Envelope.success(
+                "org.nonprofit_990", "propublica_990_org", started=t0, fetched_at=now,
                 citations=citations,
                 data={
                     "ein": ein_digits,
@@ -658,10 +611,16 @@ def org_nonprofit_990(
             params["ntee[id]"] = int(ntee)
         r = httpx.get("https://projects.propublica.org/nonprofits/api/v2/search.json", params=params, headers=_GOV_UA, timeout=timeout)
         r.raise_for_status()
-        raw = _parse_json_safe(r, "ProPublica Nonprofit Explorer")
-        orgs = _records(raw, "organizations", ("ein", "name"))
-        items, citations, md_lines = [], [], [f"# Nonprofit 990 Search: {q}", ""]
-        for o in orgs[: max(1, min(limit, 50))]:
+        raw = parse_json_safe(r, "ProPublica Nonprofit Explorer")
+        orgs = records(raw, "organizations", ("ein", "name"))
+        shown = orgs[: max(1, min(limit, 50))]
+        total = raw.get("total_results")
+        if total is not None and (type(total) is not int or total < len(orgs) or (total and not orgs)):
+            raise ValueError("Invalid nonprofit search total")
+        total_label = str(total) if total is not None else f"at least {len(orgs)}"
+        items, citations, md_lines = [], [], [f"# Nonprofit 990 Search: {q}",
+                                             f"Showing {len(shown)} of {total_label} organizations.", ""]
+        for o in shown:
             e = str(o.get("ein") or "").zfill(9)
             name = sanitize_text(str(o.get("name") or ""))[0]
             url = f"https://projects.propublica.org/nonprofits/organizations/{e}"
@@ -679,14 +638,11 @@ def org_nonprofit_990(
             citations.append(Citation(url=url, title=f"{name} (EIN {e})", fetched_at=now))
             md_lines.append(f"- {name} | EIN {o.get('strein') or e} | {o.get('city')}, {o.get('state')} | NTEE {o.get('ntee_code')} | {url}")
         md = "\n".join(md_lines)
-        return _finish(Envelope(
-            ok=True,
-            source="org.nonprofit_990",
-            fetched_at=now,
-            latency_ms=int((time.monotonic() - t0) * 1000),
-            stage="propublica_990_search",
+        return _finish(Envelope.success(
+            "org.nonprofit_990", "propublica_990_search", started=t0, fetched_at=now,
             citations=citations,
-            data={"query": q, "total_results": raw.get("total_results"), "count": len(items), "items": items},
+            data={"query": q, "total_results": total, "count": len(items), "items": items,
+                  "has_more": total > len(items) if total is not None else (True if len(orgs) > len(items) else None)},
             markdown=md,
         ))
     except Exception as exc:
@@ -771,7 +727,7 @@ def _macro_bls_qcew(
     r.raise_for_status()
     if len(r.content) > _QCEW_MAX_BYTES:
         raise ValueError(f"QCEW CSV exceeded {_QCEW_MAX_BYTES} byte safety cap")
-    if _is_html_response(r):
+    if is_html_response(r):
         raise ValueError(f"BLS QCEW returned HTML instead of CSV (HTTP {r.status_code})")
 
     reader = csv.DictReader(io.StringIO(r.text))
@@ -855,12 +811,8 @@ def _macro_bls_qcew(
                 f"estabs={row['qtrly_estabs']} | M3 emp={row['month3_emplvl']} | avg_wkly_wage=${row['avg_wkly_wage']}/wk{oty_str}"
             )
     md = "\n".join(md_lines)
-    return _finish(Envelope(
-        ok=True,
-        source="macro.bls",
-        fetched_at=now,
-        latency_ms=int((time.monotonic() - t0) * 1000),
-        stage="bls_qcew",
+    return _finish(Envelope.success(
+        "macro.bls", "bls_qcew", started=t0, fetched_at=now,
         citations=[Citation(url=url, title=f"BLS QCEW {yr} {qtr_label} ({area or ind})", fetched_at=now)],
         data={
             "dataset": "qcew",
@@ -988,7 +940,7 @@ def macro_bls(
 
         r = httpx.post(endpoint, json=payload, headers=_GOV_UA, timeout=timeout)
         r.raise_for_status()
-        raw = _parse_json_safe(r, "BLS API")
+        raw = parse_json_safe(r, "BLS API")
         if raw.get("status") != "REQUEST_SUCCEEDED":
             msgs = raw.get("message") or []
             return _finish(Envelope(
@@ -1024,11 +976,11 @@ def macro_bls(
         results = raw.get("Results")
         if not isinstance(results, dict):
             raise ValueError("BLS Results missing")
-        returned_series = _records(results, "series", ("seriesID",))
+        returned_series = records(results, "series", ("seriesID",))
         if {s["seriesID"] for s in returned_series} != set(series_ids):
             raise ValueError("BLS returned missing or unexpected series")
         for s in returned_series:
-            if not _records(s, "data", ("year", "period", "value")):
+            if not records(s, "data", ("year", "period", "value")):
                 messages = "; ".join(str(m) for m in (raw.get("message") or []))
                 raise ValueError(f"BLS returned no observations for {s['seriesID']}. {messages}".strip())
             sid = str(s.get("seriesID") or "")
@@ -1086,12 +1038,8 @@ def macro_bls(
                 md_lines.append(f"- {pt['year']}-{pt['period']} ({pt['period_name']}): {_bls_value_md(pt)}")
             md_lines.append("")
         md = "\n".join(md_lines).strip()
-        return _finish(Envelope(
-            ok=True,
-            source="macro.bls",
-            fetched_at=now,
-            latency_ms=int((time.monotonic() - t0) * 1000),
-            stage="bls_v2" if api_key else "bls_v1",
+        return _finish(Envelope.success(
+            "macro.bls", "bls_v2" if api_key else "bls_v1", started=t0, fetched_at=now,
             citations=citations,
             data={
                 "dataset": "timeseries",
@@ -1157,8 +1105,8 @@ def macro_treasury_fiscal(
 
         r = httpx.get(url, params=params, headers=_GOV_UA, timeout=timeout)
         r.raise_for_status()
-        raw = _parse_json_safe(r, "Treasury Fiscal Data")
-        rows = _records(raw, "data", ("record_date",))
+        raw = parse_json_safe(r, "Treasury Fiscal Data")
+        rows = records(raw, "data", ("record_date",))
         meta_raw = raw.get("meta")
         meta: dict[str, Any] = meta_raw if isinstance(meta_raw, dict) else {}
         df_raw = meta.get("dataFormats")
@@ -1216,10 +1164,12 @@ def macro_treasury_fiscal(
                     md_lines.append(f"- {row.get('record_date')}: {acct} | Today: unavailable")
             elif ds_low in ("mts", "deficit"):
                 rcpt, outly = row.get("current_month_gross_rcpt_amt"), row.get("current_month_gross_outly_amt")
-                try:
-                    kind = " (deficit)" if float(outly) > float(rcpt) else " (surplus)"
-                except (TypeError, ValueError):
-                    kind = ""
+                kind = ""
+                if outly is not None and rcpt is not None:
+                    try:
+                        kind = " (deficit)" if float(outly) > float(rcpt) else " (surplus)"
+                    except (TypeError, ValueError):
+                        pass
                 md_lines.append(
                     f"- {row.get('record_date')} | {sanitize_text(str(row.get('classification_desc') or ''))[0]} | "
                     f"Receipts ${rcpt} | Outlays ${outly} | Deficit/surplus ${row.get('current_month_dfct_sur_amt')}{kind}"
@@ -1234,12 +1184,8 @@ def macro_treasury_fiscal(
                 md_lines.append("- " + sanitize_text(" | ".join(summary_pairs))[0])
         md = "\n".join(md_lines)
         cite_url = str(r.url)
-        return _finish(Envelope(
-            ok=True,
-            source="macro.treasury_fiscal",
-            fetched_at=now,
-            latency_ms=int((time.monotonic() - t0) * 1000),
-            stage=f"treasury_{ds_low}",
+        return _finish(Envelope.success(
+            "macro.treasury_fiscal", f"treasury_{ds_low}", started=t0, fetched_at=now,
             citations=[Citation(url=cite_url, title=f"U.S. Treasury Fiscal Data — {label}", fetched_at=now)],
             data={
                 "dataset": ds_low,

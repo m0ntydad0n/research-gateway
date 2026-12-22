@@ -19,7 +19,7 @@ from typing import Any
 import httpx
 
 from rgw.adapters.search_providers import load_env_key
-from rgw.adapters.tier1.company_finance import _is_html_response
+from rgw.core.replies import is_html_response
 from rgw.core.models import Citation, Envelope, utc_now_iso
 from rgw.core.sanitizer import sanitize_markdown, sanitize_text
 
@@ -135,7 +135,7 @@ def _parse_openalex_work(w: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _redact_openalex_key(text: str, api_key: str) -> str:
+def _redact_openalex_key(text: str, api_key: str | None) -> str:
     out = re.sub(r"([?&]api_key=)[^&\s\"'<>]+", r"\1***", text)
     if api_key:
         out = out.replace(api_key, "***").replace(urllib.parse.quote(api_key, safe=""), "***")
@@ -257,12 +257,8 @@ def research_openalex(query: str = "", limit: int = 8, entity: str = "works", do
                 f"- Authors: {', '.join(rec['authors']) or 'n/a'}",
                 f"- Locations: {len(rec['locations'])} recorded",
             ]
-            return Envelope(
-                ok=True,
-                source="research.openalex",
-                fetched_at=now,
-                latency_ms=int((time.monotonic() - t0) * 1000),
-                stage="openalex_exact_doi",
+            return Envelope.success(
+                "research.openalex", "openalex_exact_doi", started=t0, fetched_at=now,
                 citations=cits,
                 data={
                     "mode": "exact_doi",
@@ -333,12 +329,8 @@ def research_openalex(query: str = "", limit: int = 8, entity: str = "works", do
             if not items:
                 md_lines.append("- No matching OpenAlex authors found.")
             md = "\n".join(md_lines)
-            return Envelope(
-                ok=True,
-                source="research.openalex",
-                fetched_at=now,
-                latency_ms=int((time.monotonic() - t0) * 1000),
-                stage="openalex_authors",
+            return Envelope.success(
+                "research.openalex", "openalex_authors", started=t0, fetched_at=now,
                 citations=citations,
                 data={"query": q_clean, "entity": "authors", "authenticated": bool(api_key), "count": len(items), "total": total, "items": items},
                 markdown=md,
@@ -359,12 +351,8 @@ def research_openalex(query: str = "", limit: int = 8, entity: str = "works", do
             ret_tag = " [RETRACTED]" if rec.get("is_retracted") else ""
             md_lines.append(f"- ({rec['year']}, {rec['cited_by_count']} cit.){oa_tag}{ret_tag} {rec['title']} — {', '.join(rec['authors'])} | {rec['doi']}")
         md = "\n".join(md_lines)
-        return Envelope(
-            ok=True,
-            source="research.openalex",
-            fetched_at=now,
-            latency_ms=int((time.monotonic() - t0) * 1000),
-            stage="openalex",
+        return Envelope.success(
+            "research.openalex", "openalex", started=t0, fetched_at=now,
             citations=citations,
             data={"query": q_clean, "entity": "works", "authenticated": bool(api_key), "count": len(items), "total": total, "items": items},
             markdown=md,
@@ -410,12 +398,8 @@ def research_arxiv(query: str, limit: int = 8) -> Envelope:
             citations.append(Citation(url=url, title=f"{title} ({pub})", fetched_at=now, snippet=summary[:200]))
             md_lines.append(f"- [{pub}] {title} ({', '.join(authors)}) — {url}\n  {summary[:220]}")
         md = "\n".join(md_lines)
-        return Envelope(
-            ok=True,
-            source="research.arxiv",
-            fetched_at=now,
-            latency_ms=int((time.monotonic() - t0) * 1000),
-            stage="arxiv_atom",
+        return Envelope.success(
+            "research.arxiv", "arxiv_atom", started=t0, fetched_at=now,
             citations=citations,
             data={"query": query, "count": len(items), "total": total, "items": items},
             markdown=md,
@@ -428,7 +412,7 @@ def _parse_xml_strict(resp: httpx.Response, label: str) -> ET.Element:
     raw_bytes = resp.content
     if len(raw_bytes) > _ACADEMIC_XML_MAX_BYTES:
         raise ValueError(f"{label} XML exceeded {_ACADEMIC_XML_MAX_BYTES} byte safety cap")
-    if _is_html_response(resp) or "[error]" in (resp.text or "").lstrip()[:250].lower():
+    if is_html_response(resp) or "[error]" in (resp.text or "").lstrip()[:250].lower():
         raise ValueError(f"{label} returned HTML or error text instead of XML (HTTP {resp.status_code})")
     if b"\x00" in raw_bytes or raw_bytes.startswith((b"\xff\xfe", b"\xfe\xff")):
         raise ValueError(f"{label} XML encoding rejected by XXE guard (ASCII-compatible XML required)")
@@ -993,12 +977,8 @@ def research_pubmed(
                 citations.append(Citation(url=url, title=f"{title} ({journal}, {pubdate})", fetched_at=now))
                 md_lines.append(f"- [{pubdate}] {title} — {journal} | {url}")
         md = "\n".join(md_lines)
-        return Envelope(
-            ok=True,
-            source="research.pubmed",
-            fetched_at=now,
-            latency_ms=int((time.monotonic() - t0) * 1000),
-            stage="ncbi_eutils",
+        return Envelope.success(
+            "research.pubmed", "ncbi_eutils", started=t0, fetched_at=now,
             citations=citations,
             data={"query": q, "count": len(items), "total": total, "items": items},
             markdown=md,
@@ -1139,12 +1119,8 @@ def research_crossref(query: str = "", limit: int = 8, doi: str | None = None) -
                 f"- DOI: {rec['doi']} | Year: {rec['year']} | Citations: {rec['cited_by_count']} | Publisher: {rec['publisher'] or 'n/a'}",
                 f"- Licenses: {', '.join(rec['license_urls']) or 'none listed'} | Relations: {', '.join(rec['relations'].keys()) or 'none'}",
             ]
-            return Envelope(
-                ok=True,
-                source="research.crossref",
-                fetched_at=now,
-                latency_ms=int((time.monotonic() - t0) * 1000),
-                stage="crossref_exact_doi",
+            return Envelope.success(
+                "research.crossref", "crossref_exact_doi", started=t0, fetched_at=now,
                 citations=[Citation(url=rec["url"], title=f"{rec['title']} ({rec['year']})", fetched_at=now)],
                 data={"mode": "exact_doi", "doi": doi_norm, "count": 1, "total": 1, "work": rec, "items": [rec]},
                 markdown="\n".join(md_lines),
@@ -1170,12 +1146,8 @@ def research_crossref(query: str = "", limit: int = 8, doi: str | None = None) -
             type_tag = f"[{rec['type']}] " if rec["type"] else ""
             md_lines.append(f"- {type_tag}({rec['year']}, {rec['cited_by_count']} cit.) {rec['title']} — {rec['url']}")
         md = "\n".join(md_lines)
-        return Envelope(
-            ok=True,
-            source="research.crossref",
-            fetched_at=now,
-            latency_ms=int((time.monotonic() - t0) * 1000),
-            stage="crossref",
+        return Envelope.success(
+            "research.crossref", "crossref", started=t0, fetched_at=now,
             citations=citations,
             data={"mode": "search", "query": query, "count": len(items), "total": total, "items": items},
             markdown=md,
@@ -1203,12 +1175,8 @@ def research_wikipedia(topic: str) -> Envelope:
         extract = sanitize_text(d.get("extract") or "")[0]
         url = ((d.get("content_urls") or {}).get("desktop") or {}).get("page") or f"https://en.wikipedia.org/wiki/{slug}"
         md = f"# Wikipedia: {title}\n\n{extract}\n\nSource: {url}"
-        return Envelope(
-            ok=True,
-            source="research.wikipedia",
-            fetched_at=now,
-            latency_ms=int((time.monotonic() - t0) * 1000),
-            stage="wikipedia_rest",
+        return Envelope.success(
+            "research.wikipedia", "wikipedia_rest", started=t0, fetched_at=now,
             citations=[Citation(url=url, title=title, fetched_at=now, snippet=extract[:220])],
             data={"title": title, "description": d.get("description"), "extract": extract, "url": url},
             markdown=md,

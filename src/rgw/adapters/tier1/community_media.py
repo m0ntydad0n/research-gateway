@@ -16,6 +16,7 @@ import httpx
 from bs4 import BeautifulSoup
 
 from rgw.core.models import Citation, Envelope, utc_now_iso
+from rgw.core.replies import SearchPage, web_link
 from rgw.core.sanitizer import sanitize_text
 from rgw.core.ssrf import SSRFBlockedError, safe_fetch
 
@@ -228,12 +229,8 @@ def forum_discourse(
                 md_lines.append(f"- [{created}, {posts_count} posts, {likes} likes] {title} — {turl}")
             stage = "discourse_latest"
 
-        return Envelope(
-            ok=True,
-            source=src,
-            fetched_at=now,
-            latency_ms=int((time.monotonic() - t0) * 1000),
-            stage=stage,
+        return Envelope.success(
+            src, stage, started=t0, fetched_at=now,
             citations=citations,
             data={"forum": host, "mode": m, "query": q_clean, "topic_id": topic_id, "count": len(items), "items": items},
             markdown="\n".join(md_lines),
@@ -276,18 +273,22 @@ def media_podcasts(query: str, mode: str = "shows", limit: int = 10) -> Envelope
         )
         r.raise_for_status()
         raw = r.json()
-        results = (raw.get("results") or [])[:clamped]
+        page = SearchPage(raw, "results", clamped)
+        # Apple counts this response, not all matching podcasts.
+        if not page.received and raw.get("resultCount") not in (None, 0):
+            raise ValueError("Inconsistent empty podcast page")
         items: list[dict[str, Any]] = []
         citations: list[Citation] = []
         md_lines = [f"# Podcast {m.title()} Search: {q_clean}", ""]
-        for row in results:
-            if not isinstance(row, dict):
-                continue
+        for row in page.rows:
+            feed_url = web_link(row.get("feedUrl"))
+            apple_url = web_link(row.get("collectionViewUrl"), row.get("trackViewUrl"))
             if m == "shows":
-                name = _clean(row.get("collectionName") or row.get("trackName"))
+                label = page.label(row.get("collectionName") or row.get("trackName"), apple_url or feed_url)
+                if not label:
+                    continue
+                name = _clean(label)
                 host = _clean(row.get("artistName"))
-                feed_url = str(row.get("feedUrl") or "").strip()
-                apple_url = str(row.get("collectionViewUrl") or row.get("trackViewUrl") or "").strip()
                 genre = _clean(row.get("primaryGenreName"))
                 ep_count = row.get("trackCount")
                 rec = {
@@ -300,18 +301,20 @@ def media_podcasts(query: str, mode: str = "shows", limit: int = 10) -> Envelope
                 }
                 items.append(rec)
                 if rec["url"]:
-                    citations.append(Citation(url=rec["url"], title=f"{name} ({host})", fetched_at=now, snippet=f"RSS: {feed_url}" if feed_url else None))
+                    citations.append(Citation(url=rec["url"], title=f"{name} ({host})", fetched_at=now, snippet=f"RSS: {feed_url}" if feed_url else ""))
                 feed_note = f" | RSS: {feed_url}" if feed_url else ""
                 md_lines.append(f"- {name} by {host} ({genre}, {ep_count} eps){feed_note} — {rec['url']}")
             else:
-                title = _clean(row.get("trackName"))
+                ep_url = web_link(row.get("trackViewUrl"), apple_url)
+                label = page.label(row.get("trackName"), ep_url or feed_url)
+                if not label:
+                    continue
+                title = _clean(label)
                 show = _clean(row.get("collectionName"))
                 pub = str(row.get("releaseDate") or "")[:10]
                 dur_ms = row.get("trackTimeMillis")
                 dur_min = round(dur_ms / 60000.0, 1) if isinstance(dur_ms, (int, float)) and dur_ms > 0 else None
                 desc = _clean(row.get("shortDescription") or row.get("description"))[:220]
-                feed_url = str(row.get("feedUrl") or "").strip()
-                ep_url = str(row.get("trackViewUrl") or row.get("collectionViewUrl") or "").strip()
                 rec = {
                     "title": title,
                     "show": show,
@@ -330,14 +333,10 @@ def media_podcasts(query: str, mode: str = "shows", limit: int = 10) -> Envelope
                     md_lines.append(f"  {desc}")
         if not items:
             md_lines.append("- No matching podcasts found.")
-        return Envelope(
-            ok=True,
-            source=src,
-            fetched_at=now,
-            latency_ms=int((time.monotonic() - t0) * 1000),
-            stage=f"itunes_podcasts_{m}",
+        return Envelope.success(
+            src, f"itunes_podcasts_{m}", started=t0, fetched_at=now,
             citations=citations,
-            data={"query": q_clean, "mode": m, "count": len(items), "items": items},
+            data={"query": q_clean, "mode": m, **page.summary(items, md_lines)},
             markdown="\n".join(md_lines),
         ).finalize()
     except Exception as exc:

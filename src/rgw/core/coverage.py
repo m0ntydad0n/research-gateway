@@ -144,6 +144,8 @@ def _extract_pagination(data: dict[str, Any]) -> dict[str, Any] | None:
     total = data.get("total")
     if total is None:
         total = data.get("total_count")
+    if total is None:
+        total = data.get("total_results")
     total_rel = data.get("total_relation")
     has_more = data.get("has_more")
     if returned is None and total is None and has_more is None:

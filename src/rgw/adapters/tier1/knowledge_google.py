@@ -16,6 +16,7 @@ import httpx
 
 from rgw.adapters.search_providers import load_env_key
 from rgw.core.models import Citation, Envelope, utc_now_iso
+from rgw.core.replies import SearchPage, parse_json_safe, records, web_link
 from rgw.core.sanitizer import sanitize_text
 from rgw.core.ssrf import validate_url_syntax
 
@@ -53,6 +54,15 @@ def _redact_key(text: str, key: str | None) -> str:
     if key:
         out = out.replace(key, "***").replace(urllib.parse.quote(key, safe=""), "***")
     return out
+
+
+def _google_page(raw: object, key: str, limit: int) -> SearchPage:
+    # An explicit zero can explain an omitted list, never a null or malformed one.
+    if isinstance(raw, dict) and key not in raw and _is_strict_int(raw.get("totalItems")) and raw["totalItems"] == 0:
+        raw = {**raw, key: []}
+    if not isinstance(raw, dict):
+        raise ValueError("Invalid Google search response")
+    return SearchPage(raw, key, limit, total=raw.get("totalItems"), more=bool(raw.get("nextPageToken")))
 
 
 def _extract_claim_value(claim: dict[str, Any]) -> str | None:
@@ -108,9 +118,15 @@ def research_wikidata(
                 timeout=15.0,
             )
             r.raise_for_status()
-            ent = ((r.json().get("entities") or {}).get(qid_clean)) or {}
-            if not ent or ent.get("missing") is not None:
+            raw = r.json()
+            error = raw.get("error")
+            ent = (raw.get("entities") or {}).get(qid_clean)
+            if (isinstance(error, dict) and error.get("code") == "no-such-entity") or (
+                not error and not raw.get("errors") and isinstance(ent, dict) and "missing" in ent
+            ):
                 return Envelope(ok=False, source=src, stage="not_found", error=f"Wikidata entity {qid_clean} not found").finalize()
+            if error or raw.get("errors") or not isinstance(ent, dict) or not ent:
+                raise ValueError("Invalid Wikidata entity response")
             label = _clean(((ent.get("labels") or {}).get("en") or {}).get("value") or qid_clean)
             desc = _clean(((ent.get("descriptions") or {}).get("en") or {}).get("value") or "")
             claims_raw = ent.get("claims") or {}
@@ -134,12 +150,8 @@ def research_wikidata(
             cits = [Citation(url=wd_url, title=f"{label} ({qid_clean})", fetched_at=now, snippet=desc[:180])]
             if wiki_url:
                 cits.append(Citation(url=wiki_url, title=f"Wikipedia: {label}", fetched_at=now))
-            return Envelope(
-                ok=True,
-                source=src,
-                fetched_at=now,
-                latency_ms=int((time.monotonic() - t0) * 1000),
-                stage="wikidata_entity",
+            return Envelope.success(
+                src, "wikidata_entity", started=t0, fetched_at=now,
                 citations=cits,
                 data={
                     "mode": "entity",
@@ -162,12 +174,12 @@ def research_wikidata(
             timeout=15.0,
         )
         r.raise_for_status()
-        hits = (r.json().get("search") or [])[:clamped]
+        hits = records(r.json(), "search", required=("id",))[:clamped]
         items, citations, md_lines = [], [], [f"# Wikidata Entity Search: {q_clean}", ""]
         for h in hits:
-            if not isinstance(h, dict):
-                continue
             eid = _clean(h.get("id"))
+            if not _QID_RE.fullmatch(eid):
+                raise ValueError("Invalid Wikidata search ID")
             label = _clean(h.get("label"))
             desc = _clean(h.get("description"))
             url = f"https://www.wikidata.org/wiki/{eid}" if eid else ""
@@ -176,12 +188,8 @@ def research_wikidata(
             if url:
                 citations.append(Citation(url=url, title=f"{label} ({eid})", fetched_at=now, snippet=desc[:180]))
             md_lines.append(f"- {label} ({eid}): {desc} — {url}")
-        return Envelope(
-            ok=True,
-            source=src,
-            fetched_at=now,
-            latency_ms=int((time.monotonic() - t0) * 1000),
-            stage="wikidata_search",
+        return Envelope.success(
+            src, "wikidata_search", started=t0, fetched_at=now,
             citations=citations,
             data={"mode": "search", "query": q_clean, "count": len(items), "items": items},
             markdown="\n".join(md_lines),
@@ -242,14 +250,14 @@ def web_google_intel(
 
     try:
         if m == "pagespeed":
-            params: list[tuple[str, str | None]] = [
+            params = httpx.QueryParams([
                 ("url", u_clean),
                 ("strategy", strat),
                 ("category", "performance"),
                 ("category", "accessibility"),
                 ("category", "best-practices"),
                 ("category", "seo"),
-            ]
+            ])
             r = httpx.get("https://www.googleapis.com/pagespeedonline/v5/runPagespeed", params=params, headers=g_headers, timeout=30.0)
             if r.status_code == 429 and not api_key:
                 return Envelope(
@@ -260,30 +268,28 @@ def web_google_intel(
                     error="PageSpeed Insights anonymous quota exhausted (HTTP 429). Set free GOOGLE_API_KEY in env or RGW_ENV_FILE.",
                 ).finalize()
             r.raise_for_status()
-            raw = r.json()
+            raw = parse_json_safe(r, "PageSpeed")
             cats = ((raw.get("lighthouseResult") or {}).get("categories") or {})
             scores = {
-                k: round(float(v.get("score") or 0) * 100)
+                k: round(v["score"] * 100)
                 for k, v in cats.items()
-                if isinstance(v, dict) and v.get("score") is not None
+                if isinstance(v, dict) and type(v.get("score")) in (int, float) and 0 <= v["score"] <= 1
             }
             metrics = ((raw.get("loadingExperience") or {}).get("metrics") or {})
             cwv = {
                 k: {"p75": v.get("percentile"), "category": v.get("category")}
                 for k, v in metrics.items()
-                if isinstance(v, dict)
+                if isinstance(v, dict) and v.get("percentile") is not None
             }
+            if not scores and not cwv:
+                raise ValueError("PageSpeed returned no scores or field metrics")
             md_lines = [f"# PageSpeed Insights ({strat}): {u_clean}", ""]
             for k, v in scores.items():
                 md_lines.append(f"- Lighthouse {k}: {v}/100")
             for k, v in cwv.items():
                 md_lines.append(f"- Field {k}: p75={v['p75']} ({v['category']})")
-            return Envelope(
-                ok=True,
-                source=src,
-                fetched_at=now,
-                latency_ms=int((time.monotonic() - t0) * 1000),
-                stage="google_pagespeed",
+            return Envelope.success(
+                src, "google_pagespeed", started=t0, fetched_at=now,
                 citations=[Citation(url=u_clean, title=f"PageSpeed Insights ({strat}): {u_clean}", fetched_at=now)],
                 data={"mode": m, "url": u_clean, "strategy": strat, "scores": scores, "field_metrics": cwv},
                 markdown="\n".join(md_lines),
@@ -301,21 +307,21 @@ def web_google_intel(
                 timeout=15.0,
             )
             r.raise_for_status()
-            rec = (r.json() or {}).get("record") or {}
+            rec = parse_json_safe(r, "CrUX").get("record") or {}
             metrics = rec.get("metrics") or {}
             summary: dict[str, Any] = {}
             md_lines = [f"# Chrome UX Report ({ff}): {origin}", ""]
             for mk, mv in metrics.items():
                 if isinstance(mv, dict):
                     p75 = (mv.get("percentiles") or {}).get("p75")
+                    if p75 is None and not mv.get("histogram"):
+                        continue
                     summary[mk] = {"p75": p75, "histogram": mv.get("histogram")}
                     md_lines.append(f"- {mk}: p75={p75}")
-            return Envelope(
-                ok=True,
-                source=src,
-                fetched_at=now,
-                latency_ms=int((time.monotonic() - t0) * 1000),
-                stage="google_crux",
+            if not summary:
+                raise ValueError("CrUX returned no metrics")
+            return Envelope.success(
+                src, "google_crux", started=t0, fetched_at=now,
                 citations=[Citation(url=origin, title=f"Chrome UX Report ({ff}): {origin}", fetched_at=now)],
                 data={"mode": m, "origin": origin, "form_factor": ff, "metrics": summary},
                 markdown="\n".join(md_lines),
@@ -329,28 +335,34 @@ def web_google_intel(
                 timeout=15.0,
             )
             r.raise_for_status()
-            claims = (r.json().get("claims") or [])[:clamped]
+            raw = r.json()
+            if raw == {}:
+                return Envelope(ok=False, source=src, stage="ambiguous_response",
+                                error="Fact Check omitted claims; match count unknown.").finalize()
+            page = _google_page(raw, "claims", clamped)
             items, citations, md_lines = [], [], [f"# Google Fact Check Claims: {q_clean}", ""]
-            for c in claims:
-                text = _clean(c.get("text"))
+            for c in page.rows:
+                if not isinstance(c.get("text"), str) or not c["text"].strip():
+                    continue
+                text = _clean(c["text"])
                 claimant = _clean(c.get("claimant"))
-                rev = (c.get("claimReview") or [{}])[0]
-                pub = _clean((rev.get("publisher") or {}).get("name"))
+                reviews = c.get("claimReview") or [{}]
+                if not isinstance(reviews, list) or not isinstance(reviews[0], dict):
+                    continue
+                rev = reviews[0]
+                publisher = rev.get("publisher")
+                pub = _clean(publisher.get("name")) if isinstance(publisher, dict) else ""
                 rating = _clean(rev.get("textualRating"))
-                rurl = str(rev.get("url") or "").strip()
+                rurl = web_link(rev.get("url"))
                 rec = {"claim": text, "claimant": claimant, "publisher": pub, "rating": rating, "url": rurl}
                 items.append(rec)
                 if rurl:
                     citations.append(Citation(url=rurl, title=f"[{rating}] {pub}: {text[:100]}", fetched_at=now))
                 md_lines.append(f"- [{rating}] {pub}: {text} (claimant: {claimant or 'n/a'}) — {rurl}")
-            return Envelope(
-                ok=True,
-                source=src,
-                fetched_at=now,
-                latency_ms=int((time.monotonic() - t0) * 1000),
-                stage="google_factcheck",
+            return Envelope.success(
+                src, "google_factcheck", started=t0, fetched_at=now,
                 citations=citations,
-                data={"mode": m, "query": q_clean, "count": len(items), "items": items},
+                data={"mode": m, "query": q_clean, **page.summary(items, md_lines)},
                 markdown="\n".join(md_lines),
             ).finalize()
 
@@ -362,30 +374,32 @@ def web_google_intel(
                 timeout=15.0,
             )
             r.raise_for_status()
-            elems = (r.json().get("itemListElement") or [])[:clamped]
+            page = _google_page(r.json(), "itemListElement", clamped)
             items, citations, md_lines = [], [], [f"# Google Knowledge Graph: {q_clean}", ""]
-            for el in elems:
-                res = el.get("result") if isinstance(el, dict) else {}
+            for el in page.rows:
+                res = el.get("result")
                 if not isinstance(res, dict):
                     continue
-                name = _clean(res.get("name"))
+                details = res.get("detailedDescription")
+                details = details if isinstance(details, dict) else {}
+                eurl = web_link(res.get("url"), details.get("url"))
+                label = page.label(res.get("name"), eurl)
+                if not label:
+                    continue
+                name = _clean(label)
                 desc = _clean(res.get("description"))
-                detail = _clean((res.get("detailedDescription") or {}).get("articleBody"))[:220]
-                eurl = str(res.get("url") or (res.get("detailedDescription") or {}).get("url") or "").strip()
-                types = [_clean(t) for t in (res.get("@type") or [])]
+                detail = _clean(details.get("articleBody"))[:220]
+                tags = res.get("@type")
+                types = [_clean(t) for t in tags] if isinstance(tags, list) else []
                 rec = {"name": name, "types": types, "description": desc, "detail": detail, "score": el.get("resultScore"), "url": eurl}
                 items.append(rec)
                 if eurl:
                     citations.append(Citation(url=eurl, title=f"{name} ({desc})", fetched_at=now, snippet=detail[:180]))
                 md_lines.append(f"- {name} ({desc}; {', '.join(types[:3])}) — {eurl}\n  {detail}")
-            return Envelope(
-                ok=True,
-                source=src,
-                fetched_at=now,
-                latency_ms=int((time.monotonic() - t0) * 1000),
-                stage="google_kg",
+            return Envelope.success(
+                src, "google_kg", started=t0, fetched_at=now,
                 citations=citations,
-                data={"mode": m, "query": q_clean, "count": len(items), "items": items},
+                data={"mode": m, "query": q_clean, **page.summary(items, md_lines)},
                 markdown="\n".join(md_lines),
             ).finalize()
 
@@ -401,28 +415,31 @@ def web_google_intel(
                 error="Google Books anonymous quota exhausted (HTTP 429). Set GOOGLE_API_KEY or use keyless books.openlibrary.",
             ).finalize()
         r.raise_for_status()
-        vols = (r.json().get("items") or [])[:clamped]
+        page = _google_page(r.json(), "items", clamped)
         items, citations, md_lines = [], [], [f"# Google Books: {q_clean}", ""]
-        for v in vols:
-            info = v.get("volumeInfo") or {}
-            title = _clean(info.get("title"))
-            authors = [_clean(a) for a in (info.get("authors") or [])[:4]]
+        for v in page.rows:
+            info = v.get("volumeInfo")
+            info = info if isinstance(info, dict) else {}
+            burl = web_link(info.get("infoLink"), info.get("canonicalVolumeLink"), v.get("selfLink"))
+            if not burl and isinstance(v.get("id"), str) and re.fullmatch(r"[A-Za-z0-9_-]+", v["id"]):
+                burl = "https://books.google.com/books?id=" + v["id"]
+            label = page.label(info.get("title"), burl)
+            if not label:
+                continue
+            title = _clean(label)
+            names = info.get("authors")
+            authors = [_clean(a) for a in names[:4]] if isinstance(names, list) else []
             pub = _clean(info.get("publishedDate"))[:10]
-            burl = str(info.get("infoLink") or info.get("canonicalVolumeLink") or "").strip()
             desc = _clean(info.get("description"))[:220]
             rec = {"title": title, "authors": authors, "published": pub, "description": desc, "url": burl}
             items.append(rec)
             if burl:
                 citations.append(Citation(url=burl, title=f"{title} ({', '.join(authors)})", fetched_at=now, snippet=desc[:180]))
             md_lines.append(f"- [{pub}] {title} — {', '.join(authors)} | {burl}")
-        return Envelope(
-            ok=True,
-            source=src,
-            fetched_at=now,
-            latency_ms=int((time.monotonic() - t0) * 1000),
-            stage="google_books",
+        return Envelope.success(
+            src, "google_books", started=t0, fetched_at=now,
             citations=citations,
-            data={"mode": m, "query": q_clean, "count": len(items), "items": items},
+            data={"mode": m, "query": q_clean, **page.summary(items, md_lines)},
             markdown="\n".join(md_lines),
         ).finalize()
     except Exception as exc:
@@ -455,28 +472,31 @@ def books_openlibrary(query: str, mode: str = "search", limit: int = 10) -> Enve
         r = httpx.get(endpoint, params={"q": q_clean, "limit": clamped}, headers=_UA, timeout=15.0)
         r.raise_for_status()
         raw = r.json()
-        docs = (raw.get("docs") or [])[:clamped]
+        page = SearchPage(raw, "docs", clamped, total=raw.get("numFound", raw.get("num_found")))
         items, citations, md_lines = [], [], [f"# Open Library {m.title()}: {q_clean}", ""]
-        for d in docs:
-            if not isinstance(d, dict):
+        for d in page.rows:
+            key = d.get("key")
+            pattern = r"(?:/authors/)?OL[0-9]+A" if m == "authors" else r"(?:/works/)?OL[0-9]+W|(?:/books/)?OL[0-9]+M"
+            if not isinstance(key, str) or not re.fullmatch(pattern, key):
                 continue
             if m == "authors":
-                key = _clean(d.get("key"))
-                name = _clean(d.get("name"))
+                key = key.removeprefix("/authors/")
+                name = _clean(page.label(d.get("name"), key))
                 top_work = _clean(d.get("top_work"))
                 works = d.get("work_count")
-                aurl = f"https://openlibrary.org/authors/{key}" if key else "https://openlibrary.org"
+                aurl = f"https://openlibrary.org/authors/{key}"
                 rec = {"key": key, "name": name, "top_work": top_work, "work_count": works, "url": aurl}
                 items.append(rec)
                 citations.append(Citation(url=aurl, title=f"{name} ({works} works)", fetched_at=now, snippet=top_work))
                 md_lines.append(f"- {name} ({works} works; top: {top_work}) — {aurl}")
             else:
-                key = _clean(d.get("key"))
-                title = _clean(d.get("title"))
-                authors = [_clean(a) for a in (d.get("author_name") or [])[:4]]
+                title = _clean(page.label(d.get("title"), key))
+                names = d.get("author_name")
+                authors = [_clean(a) for a in names[:4]] if isinstance(names, list) else []
                 year = d.get("first_publish_year")
                 editions = d.get("edition_count")
-                burl = f"https://openlibrary.org{key}" if key.startswith("/") else "https://openlibrary.org"
+                path = key if key.startswith("/") else ("/works/" if key.endswith("W") else "/books/") + key
+                burl = f"https://openlibrary.org{path}"
                 rec = {
                     "key": key,
                     "title": title,
@@ -488,14 +508,10 @@ def books_openlibrary(query: str, mode: str = "search", limit: int = 10) -> Enve
                 items.append(rec)
                 citations.append(Citation(url=burl, title=f"{title} ({year})", fetched_at=now, snippet=", ".join(authors)))
                 md_lines.append(f"- [{year}] {title} — {', '.join(authors)} ({editions} eds) | {burl}")
-        return Envelope(
-            ok=True,
-            source=src,
-            fetched_at=now,
-            latency_ms=int((time.monotonic() - t0) * 1000),
-            stage=f"openlibrary_{m}",
+        return Envelope.success(
+            src, f"openlibrary_{m}", started=t0, fetched_at=now,
             citations=citations,
-            data={"mode": m, "query": q_clean, "total": raw.get("numFound"), "count": len(items), "items": items},
+            data={"mode": m, "query": q_clean, **page.summary(items, md_lines)},
             markdown="\n".join(md_lines),
         ).finalize()
     except Exception as exc:

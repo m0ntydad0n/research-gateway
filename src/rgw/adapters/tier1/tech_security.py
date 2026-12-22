@@ -27,6 +27,7 @@ import httpx
 from bs4 import BeautifulSoup
 
 from rgw.core.models import Citation, Envelope, utc_now_iso
+from rgw.core.replies import records
 from rgw.core.sanitizer import sanitize_markdown, sanitize_text
 from rgw.core.ssrf import SSRFBlockedError, safe_fetch, validate_url_syntax
 from rgw.extract.pipeline import extract_url
@@ -121,12 +122,8 @@ def intel_domain_rdap_dns_ct(domain: str, include_ct: bool = True, include_tranc
     if subdomains:
         md_lines.append(f"CT subdomains ({len(subdomains)} shown): {', '.join(subdomains[:15])}")
     md = "\n".join(md_lines)
-    return Envelope(
-        ok=True,
-        source="intel.domain_rdap_dns_ct",
-        fetched_at=now,
-        latency_ms=int((time.monotonic() - t0) * 1000),
-        stage="rdap_dns_ct",
+    return Envelope.success(
+        "intel.domain_rdap_dns_ct", "rdap_dns_ct", started=t0, fetched_at=now,
         citations=[Citation(url=f"https://rdap.org/domain/{dom}", title=f"RDAP/DNS: {dom}", fetched_at=now)],
         data={"domain": dom, "rdap": rdap_info, "dns": dns_records, "tranco_rank": tranco_rank, "tranco_date": tranco_date, "ct_subdomains": subdomains},
         markdown=md,
@@ -188,12 +185,8 @@ def github_repo_intel(repo: str) -> Envelope:
         if rels:
             md_lines.append("Recent releases: " + ", ".join(f"{x['tag']} ({x['published']})" for x in rels))
         md = "\n".join(md_lines)
-        return Envelope(
-            ok=True,
-            source="github.repo_intel",
-            fetched_at=now,
-            latency_ms=int((time.monotonic() - t0) * 1000),
-            stage="github_api",
+        return Envelope.success(
+            "github.repo_intel", "github_api", started=t0, fetched_at=now,
             citations=[Citation(url=info["url"], title=info["full_name"], fetched_at=now, snippet=desc)],
             data=info,
             markdown=md,
@@ -265,12 +258,8 @@ def github_search(query: str, sort: str = "stars", limit: int = 10, scope: str =
             if not items:
                 md_lines.append("- No matching GitHub users found.")
             md = "\n".join(md_lines)
-            return Envelope(
-                ok=True,
-                source="github.search",
-                fetched_at=now,
-                latency_ms=int((time.monotonic() - t0) * 1000),
-                stage="github_users_search",
+            return Envelope.success(
+                "github.search", "github_users_search", started=t0, fetched_at=now,
                 citations=citations,
                 data={"query": q_clean, "scope": "users", "total_count": raw.get("total_count", len(items)), "items": items},
                 markdown=md,
@@ -297,12 +286,8 @@ def github_search(query: str, sort: str = "stars", limit: int = 10, scope: str =
                 citations.append(Citation(url=url, title=f"{repo_name}:{fpath}", fetched_at=now, snippet=snippet))
                 md_lines.append(f"- {repo_name}:{fpath} — {url}" + (f"\n  {snippet}" if snippet else ""))
             md = "\n".join(md_lines)
-            return Envelope(
-                ok=True,
-                source="github.search",
-                fetched_at=now,
-                latency_ms=int((time.monotonic() - t0) * 1000),
-                stage="github_code_search",
+            return Envelope.success(
+                "github.search", "github_code_search", started=t0, fetched_at=now,
                 citations=citations,
                 data={"query": q_clean, "scope": "code", "total_count": raw.get("total_count", len(items)), "items": items},
                 markdown=md,
@@ -331,12 +316,8 @@ def github_search(query: str, sort: str = "stars", limit: int = 10, scope: str =
             citations.append(Citation(url=rec["url"], title=f"{rec['full_name']} ({rec['stars']}*)", fetched_at=now, snippet=desc))
             md_lines.append(f"- {rec['full_name']} ({rec['stars']}*, {rec['language']}, {rec['pushed_at']}): {desc} — {rec['url']}")
         md = "\n".join(md_lines)
-        return Envelope(
-            ok=True,
-            source="github.search",
-            fetched_at=now,
-            latency_ms=int((time.monotonic() - t0) * 1000),
-            stage="github_api",
+        return Envelope.success(
+            "github.search", "github_api", started=t0, fetched_at=now,
             citations=citations,
             data={"query": q_clean, "scope": "repositories", "total_count": raw.get("total_count", len(items)), "items": items},
             markdown=md,
@@ -371,7 +352,7 @@ def hn_search(query: str, limit: int = 10, tags: str = "story") -> Envelope:
                 timeout=15.0,
             )
             r.raise_for_status()
-            for h in r.json().get("hits") or []:
+            for h in records(r.json(), "hits", ("objectID",)):
                 oid = str(h.get("objectID") or "")
                 if oid and oid in seen_ids:
                     continue
@@ -393,12 +374,8 @@ def hn_search(query: str, limit: int = 10, tags: str = "story") -> Envelope:
             citations.append(Citation(url=hn_url, title=f"HN ({pts}p/{cmts}c): {title}", fetched_at=now))
             md_lines.append(f"- [{pts}p/{cmts}c {dt}] {title} — {url} (HN: {hn_url})")
         md = "\n".join(md_lines)
-        return Envelope(
-            ok=True,
-            source="hn.search",
-            fetched_at=now,
-            latency_ms=int((time.monotonic() - t0) * 1000),
-            stage="hn_algolia",
+        return Envelope.success(
+            "hn.search", "hn_algolia", started=t0, fetched_at=now,
             citations=citations,
             data={"query": query, "sub_queries": sub_queries, "count": len(items), "items": items},
             markdown=md,
@@ -1013,12 +990,8 @@ def registry_package(ecosystem: str, name: str) -> Envelope:
         else:
             raise ValueError(f"Unsupported ecosystem: {ecosystem!r} (use pypi | npm | crates | go | maven | rubygems | nuget | homebrew | cask)")
         md = f"# Package: {data['name']} ({data['ecosystem']} {data['version']})\n{data.get('summary','')}\nLicense: {data.get('license') or 'unknown'}\nURL: {data['home_page']}"
-        return Envelope(
-            ok=True,
-            source="registry.package",
-            fetched_at=now,
-            latency_ms=int((time.monotonic() - t0) * 1000),
-            stage=f"registry_{eco}",
+        return Envelope.success(
+            "registry.package", f"registry_{eco}", started=t0, fetched_at=now,
             citations=[Citation(url=str(data["home_page"] or ""), title=f"{data['name']} {data['version']}", fetched_at=now)],
             data=data,
             markdown=md,
@@ -1035,7 +1008,7 @@ _CISA_KEV_TTL_S = 3600.0
 def _load_cisa_kev() -> dict[str, dict[str, Any]] | None:
     """Load CISA KEV catalog keyed by uppercase CVE ID (1-hour in-process cache).
 
-    Returns None when the feed is unreachable and nothing is cached: KEV status is then
+    Returns None on failed refresh without a fresh snapshot: KEV status is then
     unknown, which callers must not report as "not in KEV".
     """
     global _CISA_KEV_CACHE
@@ -1045,15 +1018,17 @@ def _load_cisa_kev() -> dict[str, dict[str, Any]] | None:
     try:
         r = httpx.get(_CISA_KEV_URL, headers={"User-Agent": "rgw-research/0.1"}, timeout=12.0)
         r.raise_for_status()
-        by_cve: dict[str, dict[str, Any]] = {}
-        for row in r.json().get("vulnerabilities") or []:
-            cid = str(row.get("cveID") or "").upper()
-            if cid:
-                by_cve[cid] = row
+        raw = r.json()
+        rows = records(raw, "vulnerabilities", ("cveID",))
+        # This is a full catalog, not a filtered search. Never infer absence from a broken snapshot.
+        by_cve = {row["cveID"].strip().upper(): row for row in rows}
+        if (not rows or len(by_cve) != len(rows) or raw.get("count", len(rows)) != len(rows)
+                or any(not re.fullmatch(r"CVE-[0-9]{4}-[0-9]{4,}", key) for key in by_cve)):
+            raise ValueError("Invalid or incomplete catalog")
         _CISA_KEV_CACHE = (now_m, by_cve)
         return by_cve
     except Exception:
-        return _CISA_KEV_CACHE[1] if _CISA_KEV_CACHE is not None else None
+        return None
 
 
 def security_cve_osv_kev(query: str, ecosystem: str | None = None, limit: int = 10, kev_only: bool = False) -> Envelope:
@@ -1175,12 +1150,8 @@ def security_cve_osv_kev(query: str, ecosystem: str | None = None, limit: int = 
         if not kev_known:
             md_lines.insert(1, "CISA KEV status unknown (catalog unavailable); in_cisa_kev is null, not false.")
         md = "\n".join(md_lines)
-        return Envelope(
-            ok=True,
-            source="security.cve_osv_kev",
-            fetched_at=now,
-            latency_ms=int((time.monotonic() - t0) * 1000),
-            stage=stage,
+        return Envelope.success(
+            "security.cve_osv_kev", stage, started=t0, fetched_at=now,
             citations=citations,
             data={"query": q, "ecosystem": ecosystem, "kev_only": kev_only, "kev_status": "ok" if kev_known else "unavailable",
                   "kev_catalog_size": len(kev_map) if kev_known else None, "count": len(items), **extra, "items": items},

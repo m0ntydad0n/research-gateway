@@ -1,7 +1,7 @@
 """Read-only Mini NAS DuckDB Parquet query runner.
 
 Executes allowlisted SELECT/WITH queries in DuckDB `:memory:` over SSH against
-`/Volumes/archive/pdw/lake/*.parquet` on host `mini` (configurable via `RGW_MINI_SSH_HOST`).
+`/data/lake/*.parquet` on host `mini` (configurable via `RGW_MINI_SSH_HOST`).
 Strictly read-only: rejects DDL/DML/COPY/ATTACH keywords and any table outside the lake dir.
 """
 from __future__ import annotations
@@ -17,11 +17,7 @@ from typing import Any, Callable
 from rgw.core.models import utc_now_iso
 
 _DEFAULT_SSH_HOST = "mini"
-_DEFAULT_LAKE_DIR = "/Volumes/archive/pdw/lake"
-_DEFAULT_MINI_PYTHONS = (
-    "/Users/monty/projects/aeo-ops/.venv/bin/python",
-    "python3",
-)
+_DEFAULT_LAKE_DIR = "/data/lake"
 
 _FORBIDDEN_SQL_RE = re.compile(
     r"\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|REPLACE|TRUNCATE|COPY|EXPORT|IMPORT|ATTACH|DETACH|INSTALL|LOAD|PRAGMA|CALL)\b",
@@ -65,7 +61,7 @@ def run_mini_sql(
     timeout_s: int = 90,
     runner: Callable[[str], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Execute a validated read-only DuckDB query on Mini against `/Volumes/archive/pdw/lake`.
+    """Execute a validated read-only DuckDB query on Mini against `/data/lake`.
 
     Returns {ok, columns, rows, row_count, tables, sql_sha256, content_sha256, observed_at, error}.
     """
@@ -102,12 +98,7 @@ def run_mini_sql(
     )
     b64_script = base64.b64encode(remote_script.encode("utf-8")).decode("ascii")
     runner_one_liner = f"import base64; exec(base64.b64decode('{b64_script}'))"
-    py_probe = " || ".join(
-        f"(test -x {p} && {p} -c \"{runner_one_liner}\")"
-        if p.startswith("/")
-        else f"({p} -c \"{runner_one_liner}\")"
-        for p in _DEFAULT_MINI_PYTHONS
-    )
+    py_probe = f'python3 -c "{runner_one_liner}"'
     cmd = ["ssh", "-o", "ConnectTimeout=8", "-o", "BatchMode=yes", host, py_probe]
     try:
         proc = subprocess.run(

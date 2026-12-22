@@ -13,8 +13,24 @@ from typing import Any
 DEFAULT_STATE_DIR = pathlib.Path(os.environ.get("RGW_STATE_DIR", pathlib.Path.home() / ".local" / "share" / "rgw"))
 
 
+# Earlier handlers could cache upstream errors as successful empty results.
+# Only invalidate the affected free responses; never cause a paid retry.
+_VALIDATED_REPLIES = {
+    "research.wikidata", "books.openlibrary", "web.google_intel", "health.fda_trials",
+    "gov.census_legal", "research.datacite", "social.bluesky", "news.gdelt", "hn.search",
+    "media.podcasts", "org.nonprofit_990", "security.cve_osv_kev",
+}
+
+
+_PAGE_REPLIES = {"web.google_intel", "research.wikidata", "news.gdelt", "media.podcasts",
+                 "gov.census_legal", "books.openlibrary", "social.bluesky"}
+
+
 def make_cache_key(source: str, params: dict[str, Any]) -> str:
-    canonical = json.dumps({"s": source, "p": params}, sort_keys=True, separators=(",", ":"), default=str)
+    payload: dict[str, Any] = {"s": source, "p": params}
+    if source in _VALIDATED_REPLIES:
+        payload["reply_version"] = 3 if source in _PAGE_REPLIES else 2
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 

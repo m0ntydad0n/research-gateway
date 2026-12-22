@@ -19,7 +19,7 @@ import subprocess
 from typing import Any, Callable, Iterable
 
 try:  # Import succeeds when loaded inside Hermes Agent.
-    from agent.web_search_provider import WebSearchProvider as _WebSearchProvider
+    from agent.web_search_provider import WebSearchProvider as _WebSearchProvider  # ty: ignore[import-not-found]  # Optional host API.
 except Exception:  # pragma: no cover - keeps module testable outside Hermes.
     class _WebSearchProvider:  # type: ignore[no-redef]
         pass

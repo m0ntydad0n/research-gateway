@@ -21,18 +21,12 @@ from typing import Any
 import httpx
 
 from rgw.core.models import Citation, Envelope, utc_now_iso
+from rgw.core.replies import is_html_response
 from rgw.core.sanitizer import sanitize_markdown, sanitize_text
 
 SEC_IDENTITY = os.environ.get("RGW_SEC_IDENTITY", "ResearchGateway/0.1 research-gateway@example.org")
 SEC_HEADERS = {"User-Agent": SEC_IDENTITY, "Accept": "application/json"}
 _SEC_TICKERS_CACHE: dict[str, Any] = {"fetched_at": 0.0, "rows": []}
-
-
-def _is_html_response(resp: httpx.Response) -> bool:
-    """HTTP-200 HTML trap: error/consent pages served where JSON/CSV/XML was expected (shared by tier-1 adapters)."""
-    ctype = (resp.headers.get("content-type") or "").lower()
-    head = (resp.text or "").lstrip()[:200].lower()
-    return "html" in ctype or head.startswith("<!doctype html") or head.startswith("<html")
 
 
 def _sanitize_nested(val: Any) -> Any:
@@ -100,12 +94,8 @@ def _sec_ticker_exchange_lookup(query: str, limit: int = 10, timeout: float = 15
             citations.append(Citation(url=url, title=f"{h['ticker']} — {clean_name} ({h['exchange']})", fetched_at=now))
             md_lines.append(f"- {h['ticker']} | {clean_name} | CIK {h['cik']} | {h['exchange']} | {url}")
         md = "\n".join(md_lines)
-        return Envelope(
-            ok=True,
-            source="sec.company_filings",
-            fetched_at=now,
-            latency_ms=int((time.monotonic() - t0) * 1000),
-            stage="sec_tickers_exchange",
+        return Envelope.success(
+            "sec.company_filings", "sec_tickers_exchange", started=t0, fetched_at=now,
             citations=citations,
             data={"query": q, "count": len(items), "items": items},
             markdown=md,
@@ -139,12 +129,8 @@ def sec_company_filings(ticker_or_cik: str, form: str | None = None, limit: int 
                 citations.append(Citation(url=url, title=f"{comp.name} {f_form} ({f_date})", fetched_at=now, snippet=desc))
             md_lines.append(f"- {f_date} | {f_form} | {acc} | {url}")
         md = "\n".join(md_lines)
-        return Envelope(
-            ok=True,
-            source="sec.company_filings",
-            fetched_at=now,
-            latency_ms=int((time.monotonic() - t0) * 1000),
-            stage="edgartools",
+        return Envelope.success(
+            "sec.company_filings", "edgartools", started=t0, fetched_at=now,
             citations=citations,
             data={"name": comp.name, "cik": str(comp.cik), "tickers": list(getattr(comp, "tickers", []) or []), "filings": rows},
             markdown=md,
@@ -188,12 +174,8 @@ def sec_xbrl_facts(ticker_or_cik: str) -> Envelope:
             md_lines.append(raw_str)
         md = "\n".join(md_lines)
         url = f"https://www.sec.gov/edgar/browse/?CIK={str(comp.cik).zfill(10)}"
-        return Envelope(
-            ok=True,
-            source="sec.xbrl_facts",
-            fetched_at=now,
-            latency_ms=int((time.monotonic() - t0) * 1000),
-            stage="edgartools",
+        return Envelope.success(
+            "sec.xbrl_facts", "edgartools", started=t0, fetched_at=now,
             citations=[Citation(url=url, title=f"SEC EDGAR XBRL: {comp.name}", fetched_at=now)],
             data=summary,
             markdown=md,
@@ -322,12 +304,8 @@ def sec_full_text_search(
             and fetched_n > 0
             and all((it.get("full_text_check") or {}).get("complete") for it in items if isinstance(it.get("full_text_check"), dict))
         )
-        return Envelope(
-            ok=True,
-            source="sec.full_text_search",
-            fetched_at=now,
-            latency_ms=int((time.monotonic() - t0) * 1000),
-            stage="sec_efts",
+        return Envelope.success(
+            "sec.full_text_search", "sec_efts", started=t0, fetched_at=now,
             citations=citations,
             data={
                 "query": query,
@@ -696,7 +674,7 @@ def macro_fred(
             params["coed"] = e_date
         r = httpx.get("https://fred.stlouisfed.org/graph/fredgraph.csv", params=params, timeout=15.0, follow_redirects=True)
         r.raise_for_status()
-        if _is_html_response(r):
+        if is_html_response(r):
             raise ValueError(f"FRED returned HTML instead of CSV for {sid}")
         reader = list(csv.reader(io.StringIO(r.text)))
         if len(reader) < 2 or len(reader[0]) < 2:
@@ -729,12 +707,8 @@ def macro_fred(
             md_lines.append(f"- {o['date']}: {o['value']}")
         md = "\n".join(md_lines)
         page_url = f"https://fred.stlouisfed.org/series/{sid}"
-        return Envelope(
-            ok=True,
-            source="macro.fred",
-            fetched_at=now,
-            latency_ms=int((time.monotonic() - t0) * 1000),
-            stage="fred_csv",
+        return Envelope.success(
+            "macro.fred", "fred_csv", started=t0, fetched_at=now,
             citations=[Citation(url=page_url, title=f"FRED {sid}", fetched_at=now, snippet=f"Latest {latest.get('date')}: {latest.get('value')}")],
             data={
                 "series_id": sid,
@@ -897,12 +871,8 @@ def jobs_ats_board(
             comp_str = f" | {p['compensation']}" if p.get("compensation") else ""
             md_lines.append(f"- {p['title']} ({p['location']}){comp_str} — {p['url']}")
         md = "\n".join(md_lines)
-        return Envelope(
-            ok=True,
-            source="jobs.ats_board",
-            fetched_at=now,
-            latency_ms=int((time.monotonic() - t0) * 1000),
-            stage=f"ats_{provider}",
+        return Envelope.success(
+            "jobs.ats_board", f"ats_{provider}", started=t0, fetched_at=now,
             citations=citations,
             data={
                 "ats": provider,

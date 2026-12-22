@@ -124,7 +124,7 @@ def run_lender_exception_dossier(
     repdte = str(rule["asset_as_of_repdte"])
     hmda_table = f"@hmda_lar_{report_year}.parquet"
     citations: list[Citation] = [
-        Citation(url=rule["fr_url"], title=f"Reg C {report_year} threshold ({rule['fr_doc']})", source="gov.federal_register", fetched_at=now),
+        Citation(url=rule["fr_url"], title=f"Reg C {report_year} threshold ({rule['fr_doc']})", fetched_at=now),
     ]
 
     # Wave 1A: FDIC year-end historical assets (never use current fdic_institutions snapshot as historical assets!)
@@ -134,7 +134,7 @@ def run_lender_exception_dossier(
         fdic_sha = hashlib.sha256(json.dumps(fdic_rows, sort_keys=True).encode("utf-8")).hexdigest()
     else:
         fdic_rows, fdic_url, fdic_sha = _fetch_fdic_year_end_assets(repdte)
-    citations.append(Citation(url=fdic_url, title=f"FDIC year-end assets ({repdte})", source="finance.fdic", fetched_at=now))
+    citations.append(Citation(url=fdic_url, title=f"FDIC year-end assets ({repdte})", fetched_at=now))
 
     asset_pairs: list[tuple[int, int]] = []
     for r in fdic_rows:
@@ -281,7 +281,7 @@ def run_lender_exception_dossier(
             reg_entity_id = ent.get("registration_number") or ent.get("registration_authority_entity_id")
             gleif_legal = ent.get("legal_name") or fdic_name
             gleif_url = f"https://search.gleif.org/#/record/{lei}"
-            citations.append(Citation(url=gleif_url, title=f"GLEIF LEI {lei} (CERT {cert})", source="kyb.gleif_lei", fetched_at=now))
+            citations.append(Citation(url=gleif_url, title=f"GLEIF LEI {lei} (CERT {cert})", fetched_at=now))
 
             authority_verified = (reg_auth == "RA000744" and str(reg_entity_id or "").lstrip("0") == cert.lstrip("0"))
             gleif_sha = hashlib.sha256(json.dumps(ent, sort_keys=True, default=str).encode("utf-8")).hexdigest()
@@ -544,7 +544,7 @@ def run_grant_exception_dossier(
                         art_rec["paragraph_count"] = f_obj.get("paragraph_count")
                         art_rec["xml_source"] = f_obj.get("source")
                         if w_obj.get("pmcid"):
-                            citations.append(Citation(url=f"https://pmc.ncbi.nlm.nih.gov/articles/{w_obj['pmcid']}/", title=str(w_obj.get("title") or pmcid), source="research.pubmed", fetched_at=now))
+                            citations.append(Citation(url=f"https://pmc.ncbi.nlm.nih.gov/articles/{w_obj['pmcid']}/", title=str(w_obj.get("title") or pmcid), fetched_at=now))
                 elif pmid:
                     time.sleep(0.35)
                     art_env = gw.call("research.pubmed", {"pmid": str(pmid), "xml_fallback": False}, no_cache=no_cache, run_id=run_id)

@@ -31,4 +31,6 @@ Use environment variables or an explicit `RGW_ENV_FILE` for provider keys. Nothi
 
 `rgw daemon` binds to 127.0.0.1:8787. Set a private, unpredictable `RGW_DAEMON_TOKEN` in the daemon and client environments. Execution endpoints require `Authorization: Bearer <token>`; when using `RGW_DAEMON_URL`, the CLI supplies it from the environment. No token is created automatically. It is for trusted local API clients, not public hosting; browser-origin requests are rejected. Do not expose it with a tunnel or reverse proxy. Reading external sources can write local cache/artifact files and consume provider credits if authorized.
 
+Optional Fusion lake queries use the remote host's `python3` with DuckDB. Set `RGW_MINI_SSH_HOST` (default `mini`) and `RGW_MINI_LAKE_DIR` (default `/data/lake`) to match your environment. If upgrading from a host-specific path, configure the mount before running lake queries.
+
 `RGW_DAEMON_URL` is an advanced client setting. Leave it unset for ordinary CLI/MCP use. A daemon is a separate process with its own environment; do not assume per-call caller settings are inherited.

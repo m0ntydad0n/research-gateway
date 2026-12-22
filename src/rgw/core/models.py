@@ -3,6 +3,7 @@ from __future__ import annotations
 import datetime
 import hashlib
 import json
+import time
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
@@ -50,6 +51,14 @@ class Envelope(BaseModel):
     data: Any = None
     markdown: str | None = None
     error: str | None = None
+
+    @classmethod
+    def success(cls, source: str, stage: str, *, started: float, fetched_at: str,
+                citations: list[Citation], data: dict[str, Any], markdown: str) -> "Envelope":
+        """Build an ordinary free result. The caller sanitizes before finalizing."""
+        return cls(ok=True, source=source, stage=stage, fetched_at=fetched_at,
+                   latency_ms=int((time.monotonic() - started) * 1000),
+                   citations=citations, data=data, markdown=markdown)
 
     def finalize(self) -> "Envelope":
         payload = self.markdown if self.markdown is not None else json.dumps(self.data, sort_keys=True, default=str)

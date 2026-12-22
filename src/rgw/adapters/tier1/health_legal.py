@@ -17,6 +17,7 @@ import httpx
 from rgw.adapters.search_providers import load_env_key
 from rgw.adapters.tier1.finance_macro import _install_httpx_log_redactor
 from rgw.core.models import Citation, Envelope, utc_now_iso
+from rgw.core.replies import SearchPage, records, web_link
 from rgw.core.sanitizer import sanitize_text
 
 _install_httpx_log_redactor()
@@ -77,12 +78,13 @@ def health_fda_trials(
                 params["filter.overallStatus"] = st_clean
             r = httpx.get("https://clinicaltrials.gov/api/v2/studies", params=params, headers=_UA, timeout=15.0)
             r.raise_for_status()
-            raw = r.json()
-            studies = (raw.get("studies") or [])[:clamped]
+            studies = records(r.json(), "studies")[:clamped]
             items, citations, md_lines = [], [], [f"# ClinicalTrials.gov Studies: {q_clean}", ""]
             for st in studies:
                 ps = st.get("protocolSection") or {}
                 ident = ps.get("identificationModule") or {}
+                if not isinstance(ident.get("nctId"), str) or not ident["nctId"].strip():
+                    raise ValueError("ClinicalTrials.gov study missing nctId")
                 stat_m = ps.get("statusModule") or {}
                 spon_m = ps.get("sponsorCollaboratorsModule") or {}
                 des_m = ps.get("designModule") or {}
@@ -94,7 +96,7 @@ def health_fda_trials(
                 phases = [_clean(p) for p in (des_m.get("phases") or [])]
                 conditions = [_clean(c) for c in (cond_m.get("conditions") or [])[:4]]
                 enrollment = (des_m.get("enrollmentInfo") or {}).get("count")
-                url = f"https://clinicaltrials.gov/study/{nct}" if nct else "https://clinicaltrials.gov/"
+                url = f"https://clinicaltrials.gov/study/{nct}"
                 rec = {
                     "nct_id": nct,
                     "title": title,
@@ -108,12 +110,8 @@ def health_fda_trials(
                 items.append(rec)
                 citations.append(Citation(url=url, title=f"{nct}: {title} ({overall})", fetched_at=now, snippet=sponsor))
                 md_lines.append(f"- [{nct}, {overall}, {', '.join(phases) or 'n/a'}] {title} (sponsor: {sponsor}, n={enrollment}) — {url}")
-            return Envelope(
-                ok=True,
-                source=src,
-                fetched_at=now,
-                latency_ms=int((time.monotonic() - t0) * 1000),
-                stage="clinicaltrials_v2",
+            return Envelope.success(
+                src, "clinicaltrials_v2", started=t0, fetched_at=now,
                 citations=citations,
                 data={"dataset": ds, "query": q_clean, "count": len(items), "items": items},
                 markdown="\n".join(md_lines),
@@ -140,6 +138,10 @@ def health_fda_trials(
                 params["search"] = f"openfda.brand_name:{term}"
         r = httpx.get(ep_map[ds], params=params, headers=fda_headers, timeout=15.0)
         if r.status_code == 404:
+            # Only the documented no-match response is evidence of zero records.
+            error = r.json().get("error") or {}
+            if error.get("code") != "NOT_FOUND" or str(error.get("message")).strip().lower().rstrip("!.") != "no matches found":
+                raise ValueError("Unrecognized openFDA 404 response")
             return Envelope(
                 ok=True,
                 source=src,
@@ -151,15 +153,17 @@ def health_fda_trials(
             ).finalize()
         r.raise_for_status()
         raw = r.json()
-        results = (raw.get("results") or [])[:clamped]
+        required = {"openfda_events": ("safetyreportid",), "openfda_labels": ("id",)}
+        results = records(raw, "results", required=required.get(ds, ()))[:clamped]
         total = ((raw.get("meta") or {}).get("results") or {}).get("total")
         items, md_lines = [], [f"# openFDA ({ds}){f': {q_clean}' if q_clean else ''}", f"Total matching records: {total}", ""]
         for row in results:
-            if not isinstance(row, dict):
-                continue
             if ds == "openfda_recalls":
+                recall_id = row.get("recall_number") or row.get("event_id")
+                if not isinstance(recall_id, (str, int)) or isinstance(recall_id, bool) or not _clean(recall_id):
+                    raise ValueError("openFDA recall missing recall_number or event_id")
                 rec = {
-                    "recall_number": _clean(row.get("recall_number") or row.get("event_id")),
+                    "recall_number": _clean(recall_id),
                     "firm": _clean(row.get("recalling_firm")),
                     "classification": _clean(row.get("classification")),
                     "status": _clean(row.get("status")),
@@ -195,12 +199,8 @@ def health_fda_trials(
                 items.append(rec)
                 md_lines.append(f"- {', '.join(brand or generic or [rec['id']])}: {indications}")
         cit_url = "https://open.fda.gov/apis/drug/"
-        return Envelope(
-            ok=True,
-            source=src,
-            fetched_at=now,
-            latency_ms=int((time.monotonic() - t0) * 1000),
-            stage=ds,
+        return Envelope.success(
+            src, ds, started=t0, fetched_at=now,
             citations=[Citation(url=cit_url, title=f"openFDA {ds}: {q_clean or 'recent'}", fetched_at=now)],
             data={"dataset": ds, "query": q_clean, "total": total, "count": len(items), "items": items},
             markdown="\n".join(md_lines),
@@ -267,21 +267,30 @@ def gov_census_legal(
                 return Envelope(ok=False, source=src, stage="census_error", error="Census API returned HTML error (check CENSUS_API_KEY or variable codes)").finalize()
             r.raise_for_status()
             rows = r.json()
-            if not isinstance(rows, list) or len(rows) < 2:
+            if not isinstance(rows, list) or (rows and (not isinstance(rows[0], list) or not rows[0])):
+                raise ValueError("Invalid Census ACS table")
+            if rows and any(not isinstance(col, str) or not col.strip() for col in rows[0]):
+                raise ValueError("Invalid Census ACS column name")
+            if len(rows) < 2:
                 return Envelope(ok=True, source=src, stage="census_acs", data={"dataset": ds, "count": 0, "items": []}, markdown="# U.S. Census ACS\n\n- No rows returned.").finalize()
-            hdr = [str(c) for c in rows[0]]
-            items = [dict(zip(hdr, [_clean(v) for v in row])) for row in rows[1 : 1 + clamped]]
-            md_lines = [f"# U.S. Census {year} {acs_clean.upper()} ({geo_clean})", ""]
+            hdr = rows[0]
+            window = rows[1 : 1 + clamped]
+            items = [dict(zip(hdr, [_clean(v) for v in row])) for row in window
+                     if isinstance(row, list) and len(row) == len(hdr)]
+            if not items:
+                raise ValueError("No usable Census ACS rows")
+            total = len(rows) - 1
+            md_lines = [f"# U.S. Census {year} {acs_clean.upper()} ({geo_clean})",
+                        f"Showing {len(items)} of {total}; skipped {len(window) - len(items)} invalid rows.", ""]
             for it in items:
                 md_lines.append("- " + ", ".join(f"{k}={v}" for k, v in it.items()))
-            return Envelope(
-                ok=True,
-                source=src,
-                fetched_at=now,
-                latency_ms=int((time.monotonic() - t0) * 1000),
-                stage="census_acs",
+            return Envelope.success(
+                src, "census_acs", started=t0, fetched_at=now,
                 citations=[Citation(url=f"https://api.census.gov/data/{year}/acs/{acs_clean}.html", title=f"U.S. Census {year} {acs_clean.upper()}", fetched_at=now)],
-                data={"dataset": ds, "year": year, "acs": acs_clean, "variables": vars_clean, "geography": geo_clean, "count": len(items), "items": items},
+                data={"dataset": ds, "year": year, "acs": acs_clean, "variables": vars_clean, "geography": geo_clean,
+                      "total": total, "count": len(items), "items": items,
+                      "skipped_records": len(window) - len(items), "has_more": total > len(window),
+                      "coverage": "partial" if total > len(items) else "complete"},
                 markdown="\n".join(md_lines),
             ).finalize()
 
@@ -304,28 +313,28 @@ def gov_census_legal(
             )
             r.raise_for_status()
             raw = r.json()
-            results = (raw.get("results") or [])[:clamped]
+            page = SearchPage(raw, "results", clamped, total=raw.get("count"))
             items, citations, md_lines = [], [], [f"# CourtListener Legal Search: {q_clean}", ""]
-            for row in results:
-                if not isinstance(row, dict):
+            for row in page.rows:
+                path = row.get("absolute_url")
+                if isinstance(path, str) and path.startswith("/") and not path.startswith("//"):
+                    path = "https://www.courtlistener.com" + path
+                full_url = web_link(path)
+                name = page.label(row.get("caseName") or row.get("case_name"), full_url)
+                if not name:
                     continue
-                case = _clean(row.get("caseName") or row.get("case_name"))
+                case = _clean(name)
                 court = _clean(row.get("court") or row.get("court_id"))
                 filed = _clean(row.get("dateFiled") or row.get("date_filed"))[:10]
-                abs_url = str(row.get("absolute_url") or "").strip()
-                full_url = f"https://www.courtlistener.com{abs_url}" if abs_url.startswith("/") else (abs_url or "https://www.courtlistener.com/")
                 rec = {"case_name": case, "court": court, "date_filed": filed, "docket_number": _clean(row.get("docketNumber")), "url": full_url}
                 items.append(rec)
-                citations.append(Citation(url=full_url, title=f"{case} ({court}, {filed})", fetched_at=now))
+                if full_url:
+                    citations.append(Citation(url=full_url, title=f"{case} ({court}, {filed})", fetched_at=now))
                 md_lines.append(f"- [{filed}] {case} ({court}) — {full_url}")
-            return Envelope(
-                ok=True,
-                source=src,
-                fetched_at=now,
-                latency_ms=int((time.monotonic() - t0) * 1000),
-                stage="courtlistener_v4",
+            return Envelope.success(
+                src, "courtlistener_v4", started=t0, fetched_at=now,
                 citations=citations,
-                data={"dataset": ds, "query": q_clean, "total": raw.get("count"), "count": len(items), "items": items},
+                data={"dataset": ds, "query": q_clean, **page.summary(items, md_lines)},
                 markdown="\n".join(md_lines),
             ).finalize()
 
@@ -349,11 +358,9 @@ def gov_census_legal(
         )
         r.raise_for_status()
         raw = r.json()
-        rows = (raw.get("items") or [])[:clamped]
+        rows = records(raw, "items", required=("company_number", "title"))[:clamped]
         items, citations, md_lines = [], [], [f"# UK Companies House: {q_clean}", ""]
         for row in rows:
-            if not isinstance(row, dict):
-                continue
             num = _clean(row.get("company_number"))
             title = _clean(row.get("title"))
             status = _clean(row.get("company_status"))
@@ -365,12 +372,8 @@ def gov_census_legal(
             items.append(rec)
             citations.append(Citation(url=url, title=f"{title} ({num}, {status})", fetched_at=now, snippet=addr[:180]))
             md_lines.append(f"- {title} (#{num}, {status}, {ctype}, inc. {created}) — {url}")
-        return Envelope(
-            ok=True,
-            source=src,
-            fetched_at=now,
-            latency_ms=int((time.monotonic() - t0) * 1000),
-            stage="uk_companies_house",
+        return Envelope.success(
+            src, "uk_companies_house", started=t0, fetched_at=now,
             citations=citations,
             data={"dataset": ds, "query": q_clean, "total": raw.get("total_results"), "count": len(items), "items": items},
             markdown="\n".join(md_lines),

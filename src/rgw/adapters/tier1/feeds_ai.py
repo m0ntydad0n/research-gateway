@@ -169,12 +169,8 @@ def web_feed_read(url: str, limit: int = 15, discover: bool = True) -> Envelope:
         if not citations:
             citations.append(Citation(url=final_url, title=feed_title, fetched_at=now))
         md = "\n".join(md_lines)
-        return Envelope(
-            ok=True,
-            source="web.feed_read",
-            fetched_at=now,
-            latency_ms=int((time.monotonic() - t0) * 1000),
-            stage=f"feed_{feed_type}",
+        return Envelope.success(
+            "web.feed_read", f"feed_{feed_type}", started=t0, fetched_at=now,
             citations=citations,
             data={
                 "url": final_url,
@@ -224,12 +220,8 @@ def ai_huggingface(
                 f"- Revision SHA: `{card['revision_sha']}` | Gated: {card['gated']}",
                 f"- Licenses: effective=`{card['effective_license']}` (source={card['license_source']}, quarantined={card['license_quarantined']}) | api=`{card['api_license']}` | card_frontmatter=`{card['card_frontmatter_license']}`",
             ])
-            return Envelope(
-                ok=True,
-                source="ai.huggingface",
-                fetched_at=now,
-                latency_ms=int((time.monotonic() - t0) * 1000),
-                stage="huggingface_revision_card",
+            return Envelope.success(
+                "ai.huggingface", "huggingface_revision_card", started=t0, fetched_at=now,
                 citations=cits,
                 data=card,
                 markdown=md,
@@ -298,12 +290,8 @@ def ai_huggingface(
                 c.close()
 
         md = "\n".join(md_lines)
-        return Envelope(
-            ok=True,
-            source="ai.huggingface",
-            fetched_at=now,
-            latency_ms=int((time.monotonic() - t0) * 1000),
-            stage=f"huggingface_{k}",
+        return Envelope.success(
+            "ai.huggingface", f"huggingface_{k}", started=t0, fetched_at=now,
             citations=citations,
             data={"query": q, "kind": k, "count": len(items), "items": items},
             markdown=md,

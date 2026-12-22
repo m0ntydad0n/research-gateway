@@ -82,7 +82,7 @@ def _site_base_url(api_site: str) -> str:
     return f"https://{api_site}.stackexchange.com"
 
 
-def _redact_key(text: str, key: str) -> str:
+def _redact_key(text: str, key: str | None) -> str:
     out = re.sub(r"([?&]key=)[^&\s\"'<>]+", r"\1***", text)
     if key:
         out = out.replace(key, "***").replace(urllib.parse.quote(key, safe=""), "***")
@@ -421,12 +421,8 @@ def qa_stackexchange(
         if backoff_s is not None:
             data["backoff_seconds"] = backoff_s
 
-        return Envelope(
-            ok=True,
-            source="qa.stackexchange",
-            fetched_at=now,
-            latency_ms=int((time.monotonic() - t0) * 1000),
-            stage=stage,
+        return Envelope.success(
+            "qa.stackexchange", stage, started=t0, fetched_at=now,
             citations=citations,
             data=data,
             markdown="\n".join(md_lines),

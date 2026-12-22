@@ -7,6 +7,7 @@ import math
 import os
 import pathlib
 import uuid
+from functools import partial
 from typing import Any, Callable, Literal
 
 import httpx
@@ -166,6 +167,7 @@ SOURCES: dict[str, SourceSpec] = {
             "query": "str",
             "limit": "int=10",
             "search_type": "lite|auto",
+            "include_highlights": "bool=True",
             "category": "company|publication|news|personal site|financial report|people|None",
             "include_domains": "list[str]|None",
             "exclude_domains": "list[str]|None",
@@ -219,7 +221,8 @@ SOURCES: dict[str, SourceSpec] = {
         summary="llms.txt + sitemap.xml + same-origin HTML docs scanner extracting top matching pages ($0)",
         estimated_cost_usd=0.0,
         default_ttl_s=3600,
-        params_schema={"url": "str", "query": "str", "max_pages": "int=5", "allow_subdomains": "bool=True"},
+        params_schema={"url": "str", "query": "str", "max_pages": "int=5", "allow_subdomains": "bool=True",
+                       "max_chars_per_page": "int=3200"},
     ),
     "web.feed_read": SourceSpec(
         id="web.feed_read",
@@ -1368,12 +1371,11 @@ class Gateway:
             if not spec:
                 return Envelope(ok=False, source=source_id, error=f"Unknown search provider: {provider!r}").finalize()
 
-            kwargs: dict[str, Any]
             try:
                 if chosen == "searxng":
                     if extra:
                         raise ParamError(f"Unknown parameter(s): {', '.join(sorted(extra))}. Accepted: query, limit, categories, time_range")
-                    fn, kwargs = search_searxng, {"limit": limit, "categories": categories, "time_range": time_range}
+                    invoke_search = partial(search_searxng, query, limit=limit, categories=categories, time_range=time_range)
                 else:
                     if time_range or categories != "general":
                         # Paid providers take their own filters (e.g. brave freshness); never drop these silently.
@@ -1381,6 +1383,7 @@ class Gateway:
                                          f"use its own filter parameters or provider=searxng")
                     fn = paid_search[chosen]
                     kwargs = {"limit": limit, **_coerce_kwargs(fn, extra)}
+                    invoke_search = partial(fn, query, **kwargs)
             except ParamError as exc:
                 last_error_env = _param_error(source_id, exc, spec.tier)
                 if is_auto:
@@ -1401,7 +1404,7 @@ class Gateway:
                 est_usd = 0.007
             # Budget refusal, 402 or failure: auto mode falls through to the next candidate (finally SearXNG).
             env = self._metered(source=source_id, provider=spec.provider, tier=spec.tier, estimate=est_usd,
-                                allow_paid=allow_paid, rid=rid, invoke=lambda: fn(query, **kwargs))
+                                allow_paid=allow_paid, rid=rid, invoke=invoke_search)
 
             if env.ok:
                 env = annotate_envelope_tiers(env)
@@ -1488,6 +1491,8 @@ class Gateway:
 
     def _remote_operation(self, path: str, params: dict[str, Any], *, allow_paid: bool,
                           no_cache: bool, run_id: str | None, max_chars: int | None = None) -> Envelope:
+        if not self.daemon_url:
+            raise RuntimeError("Remote operation requires a daemon URL")
         query = {"params_json": json.dumps(params), "run_id": run_id or self.run_id,
                  "allow_paid": str(allow_paid).lower(), "no_cache": str(no_cache).lower()}
         if max_chars is not None:
